@@ -699,9 +699,11 @@ export class IncrementalUpdateCoordinator {
             ? repo.lastIncrementalUpdateAt
             : new Date().toISOString(),
         incrementalUpdateCount: (repo.incrementalUpdateCount || 0) + 1,
-        // Update file and chunk counts based on pipeline results
-        fileCount:
-          repo.fileCount + pipelineResult.stats.filesAdded - pipelineResult.stats.filesDeleted,
+        // Update file and chunk counts based on pipeline results. With the SHA held
+        // back the next run repeats the whole diff, so its files are counted then.
+        fileCount: blockShaAdvancement
+          ? repo.fileCount
+          : repo.fileCount + pipelineResult.stats.filesAdded - pipelineResult.stats.filesDeleted,
         chunkCount:
           repo.chunkCount +
           pipelineResult.stats.chunksUpserted -

@@ -33,7 +33,7 @@ import type {
   RepositoryInfo,
   UpdateHistoryEntry,
 } from "../repositories/types.js";
-import type { IncrementalUpdatePipeline } from "./incremental-update-pipeline.js";
+import { IncrementalUpdatePipeline } from "./incremental-update-pipeline.js";
 import { addHistoryEntry } from "../repositories/metadata-store.js";
 import type { CoordinatorResult } from "./incremental-update-coordinator-types.js";
 import {
@@ -42,6 +42,7 @@ import {
 } from "./incremental-update-coordinator-errors.js";
 import { isStaleUpdateLock, formatElapsedTime } from "./interrupted-update-detector.js";
 import { FileManifestStoreImpl, FILE_MANIFEST_EMPTY_GENERATED_AT } from "./file-manifest-store.js";
+import type { FileManifestEntry } from "./file-manifest-store.js";
 import { LocalFolderChangeDetector } from "./local-folder-change-detector.js";
 
 /** Configuration accepted by the coordinator constructor. */
@@ -389,6 +390,19 @@ export class LocalFolderUpdateCoordinator {
         pipelineResult.stats.chunksUpserted === 0 &&
         pipelineResult.errors.length > 0;
 
+      // Count files by manifest entries, not by pipeline stats: the stats include
+      // files whose chunks were lost, and those are added again on the next run.
+      const { includeExtensions, excludePatterns } = repo;
+      const countIndexable = (files: Record<string, FileManifestEntry>): number =>
+        IncrementalUpdatePipeline.selectProcessableChanges(
+          Object.keys(files).map((path) => ({ path, status: "modified" })),
+          includeExtensions,
+          excludePatterns
+        ).length;
+      const fileCountDelta = manifestRewritten
+        ? countIndexable(nextManifestFiles) - countIndexable(priorManifest.files)
+        : 0;
+
       const updatedMetadata: RepositoryInfo = {
         ...repo,
         updateHistory: updatedHistory,
@@ -399,8 +413,7 @@ export class LocalFolderUpdateCoordinator {
             ? repo.lastIncrementalUpdateAt
             : new Date().toISOString(),
         incrementalUpdateCount: (repo.incrementalUpdateCount || 0) + 1,
-        fileCount:
-          repo.fileCount + pipelineResult.stats.filesAdded - pipelineResult.stats.filesDeleted,
+        fileCount: repo.fileCount + fileCountDelta,
         chunkCount:
           repo.chunkCount +
           pipelineResult.stats.chunksUpserted -
