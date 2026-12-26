@@ -758,7 +758,7 @@ LOG_LEVEL=debug bun run dist/index.js
 }
 ```
 
-**Action required**: Run a full re-index, or raise `CHANGE_FILE_THRESHOLD` for one CLI run.
+**Action required**: Run a full re-index, or raise `CHANGE_FILE_THRESHOLD`.
 
 ### Troubleshooting Checklist
 
@@ -1215,7 +1215,7 @@ bun run cli update <repository-name>
 Remove-Item Env:CHANGE_FILE_THRESHOLD
 ```
 
-**Note:** The MCP server does not read `CHANGE_FILE_THRESHOLD`. If `trigger_incremental_update` reports this error, run the update from the CLI.
+**Note:** The MCP server reads `CHANGE_FILE_THRESHOLD` from its own environment at startup. If `trigger_incremental_update` reports this error, run that one update from the CLI as shown above, or change the value for the server and restart it.
 
 ### Error: "Git pull failed" or Local Clone Issues
 

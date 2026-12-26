@@ -25,7 +25,8 @@ export interface CoordinatorConfig {
    *
    * Counts only files the pipeline would process (indexable and not excluded,
    * deletions included). Above this limit the update is refused with
-   * `ChangeThresholdExceededError`. The CLI sets it from CHANGE_FILE_THRESHOLD.
+   * `ChangeThresholdExceededError`. The CLI and the MCP
+   * server set it from CHANGE_FILE_THRESHOLD.
    *
    * @default 500
    */

@@ -676,7 +676,7 @@ The implementation follows the **On-Demand Trigger** model as selected in the ar
 |----------|----------|-------------|---------|
 | `GITHUB_PAT` | Yes | GitHub Personal Access Token (existing, used for cloning) | - |
 | `UPDATE_HISTORY_LIMIT` | No | Number of updates to retain in history | `20` |
-| `CHANGE_FILE_THRESHOLD` | No | Maximum changed files the CLI accepts before refusing the update | `500` |
+| `CHANGE_FILE_THRESHOLD` | No | Maximum changed files an update accepts before it is refused | `500` |
 
 ---
 

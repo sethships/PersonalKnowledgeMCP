@@ -82,8 +82,8 @@ export class ForcePushDetectedError extends CoordinatorError {
  *
  * `changeCount` covers only files the update would process (indexable and not
  * excluded, deletions included). Above the limit (default 500) a full re-index
- * is typically more efficient. The limit can be raised for a single CLI run
- * with the CHANGE_FILE_THRESHOLD environment variable.
+ * is typically more efficient. The CHANGE_FILE_THRESHOLD environment variable
+ * raises the limit, for a single CLI run or for the MCP server process.
  *
  * @example
  * ```typescript
@@ -103,8 +103,9 @@ export class ChangeThresholdExceededError extends CoordinatorError {
     super(
       `Change count (${changeCount}) exceeds threshold (${threshold}) for repository '${repositoryName}'. ` +
         `Only files the update would process are counted. ` +
-        `Full re-index required, or raise the limit for a single run by setting the environment ` +
-        `variable CHANGE_FILE_THRESHOLD=${changeCount} on one 'pk-mcp update' command.`,
+        `Full re-index required, or raise the limit with the environment variable ` +
+        `CHANGE_FILE_THRESHOLD=${changeCount}: set it on one 'pk-mcp update' command for a single ` +
+        `run, or in the MCP server's environment (then restart it) for updates it runs.`,
       false
     );
     this.name = "ChangeThresholdExceededError";

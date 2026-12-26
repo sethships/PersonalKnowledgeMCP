@@ -64,6 +64,7 @@ import { LocalFolderRepoWatchManager } from "./services/local-folder-repo-watch-
 import { ListWatchedFoldersServiceImpl } from "./services/list-watched-folders-service.js";
 import { DocumentTypeDetector } from "./documents/DocumentTypeDetector.js";
 import { DocumentChunker } from "./documents/DocumentChunker.js";
+import { parseNonNegativeIntEnv } from "./utils/env.js";
 
 // Initialize logger at application startup
 initializeLogger({
@@ -510,7 +511,12 @@ async function main(): Promise<void> {
         githubClient,
         repositoryService,
         updatePipeline,
-        { completenessChecker, githubPat, gitPat: Bun.env["GIT_PAT"] }
+        {
+          changeFileThreshold: parseNonNegativeIntEnv("CHANGE_FILE_THRESHOLD", 500),
+          completenessChecker,
+          githubPat,
+          gitPat: Bun.env["GIT_PAT"],
+        }
       );
 
       // Local-folder coordinator shares the metadata service + pipeline, so
