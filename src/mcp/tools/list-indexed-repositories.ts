@@ -162,7 +162,7 @@ export const listIndexedRepositoriesToolDefinition: Tool = {
   description:
     "Lists all repositories currently indexed in the knowledge base. " +
     "Returns repository names, URLs, indexing status (ready/indexing/error), " +
-    "file and chunk counts, last indexed timestamps (full index or incremental update, " +
+    "file and chunk counts, last indexed timestamps (full index or successful incremental update, " +
     "whichever is later), and summary statistics. " +
     "Use this to discover what repositories are available for semantic search.",
   inputSchema: {

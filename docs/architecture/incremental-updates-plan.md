@@ -5,6 +5,11 @@
 **Status:** Approved - Ready for Implementation
 **Parent Issue:** Phase 4 - Automation Pipeline
 
+> **As built:** the automatic full re-index after a force push, or above the change limit, was not
+> implemented as described in this document. Such an update is refused with an error, and the user
+> runs `pk-mcp update <repo> --force`. See
+> [Troubleshooting](../troubleshooting.md#error-change-count-exceeds-threshold).
+
 ---
 
 ## Table of Contents

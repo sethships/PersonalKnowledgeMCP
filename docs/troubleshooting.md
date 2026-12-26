@@ -752,12 +752,13 @@ LOG_LEVEL=debug bun run dist/index.js
 {
   "level": "warn",
   "filesChanged": 750,
+  "totalFilesInDiff": 910,
   "threshold": 500,
   "msg": "Change count exceeds threshold"
 }
 ```
 
-**Action required**: Use full re-index for better performance.
+**Action required**: Run a full re-index, or raise `CHANGE_FILE_THRESHOLD` for one CLI run.
 
 ### Troubleshooting Checklist
 
@@ -1169,7 +1170,10 @@ bun run cli index <repository-url> --force
 
 **Cause:** Repository history was rewritten (e.g., `git push --force`, rebased branch).
 
-**Solution:** This triggers automatic full re-index. No action needed - the system handles this gracefully.
+**Solution:** The update is refused and the index is left unchanged. Run a full re-index, which resets the local clone to the rewritten branch:
+```bash
+bun run cli update <repository-name> --force
+```
 
 **Prevention:** Avoid force-pushing to indexed branches. If force push is necessary, run `update --force` afterward.
 
@@ -1296,7 +1300,7 @@ bun run cli update <repository-name> --force
 | Error | Quick Fix Command |
 |-------|-------------------|
 | Missing lastIndexedCommitSha | `bun run cli index <url> --force` |
-| Force push detected | Automatic - no action needed |
+| Force push detected | `bun run cli update <name> --force` |
 | Rate limit exceeded | Wait for reset, ensure `GITHUB_PAT` is set |
 | Change count exceeds threshold | `bun run cli update <name> --force`, or raise `CHANGE_FILE_THRESHOLD` for one run |
 | Git pull failed | `bun run cli remove <name> --force --delete-files && bun run cli index <url>` |

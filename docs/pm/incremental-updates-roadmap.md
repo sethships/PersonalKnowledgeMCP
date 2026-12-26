@@ -29,7 +29,7 @@ The implementation follows the **On-Demand Trigger** model as selected in the ar
 - Updates triggered by agent or user after PR merge
 - No background polling or webhooks in MVP scope
 - Sequential processing (one repository at a time)
-- Automatic fallback to full re-index when appropriate
+- Updates that need a full re-index (force push, over the change limit) are refused; the user runs `update --force`
 
 ### Timeline Summary
 
@@ -99,7 +99,7 @@ The implementation follows the **On-Demand Trigger** model as selected in the ar
 - [x] `bun run cli update-all` command functional
 - [x] GitHub API integration for commit comparison working
 - [x] ChromaDB upsert/delete operations implemented
-- [x] Force push detection triggers full re-index
+- [x] Force push detection refuses the update and recommends a full re-index
 - [x] Update time <1 minute for typical PRs (5-20 files)
 - [x] Unit tests with 90%+ coverage for new components
 - [x] Integration tests passing
@@ -125,7 +125,7 @@ The implementation follows the **On-Demand Trigger** model as selected in the ar
 **Definition of Done:**
 - [x] Interrupted update detection and recovery
 - [x] Retry logic with exponential backoff
-- [x] 500-file threshold triggers full re-index
+- [x] 500-file threshold refuses the update and recommends a full re-index
 - [x] Partial failure handling (continue on individual file errors)
 - [x] Clear error messages in CLI output
 - [x] Comprehensive error handling tests
@@ -246,13 +246,13 @@ The implementation follows the **On-Demand Trigger** model as selected in the ar
   7. Update repository metadata with new commit SHA
 - ✅ Implement force push detection (commit not found error)
 - ✅ Implement 500-file threshold check
-- ✅ Trigger full re-index when appropriate
+- ✅ Refuse the update when a full re-index is needed
 
 **Acceptance Criteria:**
 - [x] Full update workflow completes successfully
 - [x] Detects "no changes needed" correctly
-- [x] Force push triggers full re-index with warning
-- [x] >500 files triggers full re-index with warning
+- [x] Force push is refused with an error that recommends a full re-index
+- [x] >500 files is refused with an error that recommends a full re-index
 - [x] Updates `lastIndexedCommitSha` on success
 - [x] Integration tests with real repository
 
@@ -503,7 +503,7 @@ The implementation follows the **On-Demand Trigger** model as selected in the ar
 - ✅ Test interrupted update recovery
 - ✅ Test retry logic behavior
 - ✅ Test partial failure handling
-- ✅ Test threshold-triggered full re-index
+- ✅ Test threshold-triggered refusal
 
 **Acceptance Criteria:**
 - [x] All error paths have test coverage
@@ -591,7 +591,7 @@ The implementation follows the **On-Demand Trigger** model as selected in the ar
 | GitHub API rate limits during development | Medium | Medium | Use mocked responses in tests; implement rate limit handling early |
 | ChromaDB prefix deletion performance | Medium | Low | Implement metadata-based filtering; benchmark with realistic data volumes |
 | Git pull conflicts in local clones | Medium | Low | Implement clone reset/recreation on conflict; document manual resolution |
-| Force push detection edge cases | Low | Medium | Conservative approach: any compare failure triggers full re-index |
+| Force push detection edge cases | Low | Medium | Conservative approach: a missing base commit refuses the update and requires a full re-index |
 | Embedding API costs during testing | Low | Medium | Use cached/mocked embeddings in unit tests; integration tests use real API sparingly |
 
 ### Schedule Risks
@@ -619,7 +619,7 @@ The implementation follows the **On-Demand Trigger** model as selected in the ar
 |-----------|-------------|--------|
 | Update time for typical PR | End-to-end timing | < 1 minute for 5-20 files |
 | CLI commands functional | Manual testing | All commands work correctly |
-| Force push handling | Test scenario | Triggers full re-index |
+| Force push handling | Test scenario | Update refused, full re-index recommended |
 | Test coverage | Coverage report | >= 90% for new code |
 
 ### Phase 2 Success Criteria
@@ -676,7 +676,7 @@ The implementation follows the **On-Demand Trigger** model as selected in the ar
 |----------|----------|-------------|---------|
 | `GITHUB_PAT` | Yes | GitHub Personal Access Token (existing, used for cloning) | - |
 | `UPDATE_HISTORY_LIMIT` | No | Number of updates to retain in history | `20` |
-| `MAX_FILES_FOR_INCREMENTAL` | No | Threshold for falling back to full re-index | `500` |
+| `CHANGE_FILE_THRESHOLD` | No | Maximum changed files the CLI accepts before refusing the update | `500` |
 
 ---
 
@@ -687,8 +687,8 @@ The implementation follows the **On-Demand Trigger** model as selected in the ar
 The architecture document provides clear decisions on all key aspects:
 - Update triggering model: On-demand (selected)
 - Concurrent updates: Sequential (decided)
-- Large change threshold: 500 files (decided)
-- Force push handling: Full re-index (decided)
+- Large change threshold: 500 files, then refuse (decided)
+- Force push handling: Refuse, user runs a full re-index (decided)
 - Branch tracking: Primary branch only (decided)
 - Notification mechanism: CLI + logs (decided)
 

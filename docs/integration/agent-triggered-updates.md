@@ -192,8 +192,8 @@ If the index update fails:
    - Start if needed: `docker-compose up -d`
 
 3. **Force Push Detected**
-   - Index will automatically trigger full re-index
-   - This is expected behavior, not an error
+   - The update is refused and the index is left unchanged
+   - Run: `bun run cli update <repository-name> --force`
 
 4. **Partial Failure**
    - Some files may have failed to index
