@@ -126,14 +126,17 @@ describe("MCP server CHANGE_FILE_THRESHOLD (#605)", () => {
   }, 60_000);
 
   it.each(["abc", "-1"])(
-    "should not run updates with an invalid limit: %s",
+    "should report an invalid limit instead of running the update: %s",
     async (value) => {
       const server = await connect(value);
 
-      const { tools } = await server.listTools();
+      const result = await server.callTool({
+        name: "trigger_incremental_update",
+        arguments: { repository: "demo" },
+      });
 
-      expect(tools.map((tool) => tool.name)).toContain("list_indexed_repositories");
-      expect(tools.map((tool) => tool.name)).not.toContain("trigger_incremental_update");
+      expect(JSON.stringify(result.content)).toContain("Invalid value for CHANGE_FILE_THRESHOLD");
+      expect(result.isError).toBe(true);
     },
     60_000
   );
