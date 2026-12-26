@@ -372,12 +372,13 @@ describe("LocalFolderUpdateCoordinator", () => {
     expect(persisted.files["bad.ts"]?.mtimeMs).toBe(seededBad.mtimeMs);
   });
 
-  // Lines per file, embedding call that fails, files that must be retried.
+  // Lines per file, embedding call that fails, number of files that must be retried.
   // 1700 lines make about 70 chunks, so two such files span two batches of 100:
-  // the second batch holds chunks of b.ts only.
+  // the second batch holds chunks of one file only. Which file that is depends
+  // on the directory walk order of the platform, so only the count is asserted.
   it.each([
-    ["the only batch", 1, 1, ["a.ts", "b.ts"]],
-    ["a later batch", 1700, 2, ["b.ts"]],
+    ["the only batch", 1, 1, 2],
+    ["a later batch", 1700, 2, 1],
   ] as const)(
     "retries the files of a failed embedding batch on the next run: %s (#605)",
     async (_case, lines, failingCall, expectedRetries) => {
@@ -413,11 +414,11 @@ describe("LocalFolderUpdateCoordinator", () => {
 
       const first = await coord.updateRepository(repo.name);
       expect(first.errors).toHaveLength(1);
-      expect(await pendingFiles()).toEqual([...expectedRetries]);
+      expect(await pendingFiles()).toHaveLength(expectedRetries);
 
       const second = await coord.updateRepository(repo.name);
       expect(second.errors).toHaveLength(0);
-      expect(second.stats.filesModified).toBe(expectedRetries.length);
+      expect(second.stats.filesModified).toBe(expectedRetries);
       expect(await pendingFiles()).toEqual([]);
     }
   );
