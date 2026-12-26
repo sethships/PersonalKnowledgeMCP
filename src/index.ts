@@ -503,6 +503,8 @@ async function main(): Promise<void> {
       const fileScanner = new FileScanner();
       const completenessChecker = new IndexCompletenessChecker(fileScanner);
 
+      const updateHistoryLimit = parseNonNegativeIntEnv("UPDATE_HISTORY_LIMIT", 20);
+
       // Create coordinator. Pass the resolved PAT (and any generic git token)
       // so updateLocalClone refreshes the authenticated origin URL before
       // pulling, surviving PAT rotation even when the clone has a stale
@@ -513,6 +515,7 @@ async function main(): Promise<void> {
         updatePipeline,
         {
           changeFileThreshold: parseNonNegativeIntEnv("CHANGE_FILE_THRESHOLD", 500),
+          updateHistoryLimit,
           completenessChecker,
           githubPat,
           gitPat: Bun.env["GIT_PAT"],
@@ -529,7 +532,7 @@ async function main(): Promise<void> {
         updatePipeline,
         undefined,
         undefined,
-        {},
+        { updateHistoryLimit },
         localFolderWatchManager
       );
 
