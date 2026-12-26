@@ -1876,7 +1876,6 @@ describe("IncrementalUpdateCoordinator", () => {
       logLatest?: { message: string; author_name: string; date: string } | null;
       diffResult?: string;
       diffError?: Error;
-      rawResult?: string;
       logBetweenTotal?: number;
     }) {
       return {
@@ -1902,11 +1901,11 @@ describe("IncrementalUpdateCoordinator", () => {
           // Range lookup: git.log({ from, to })
           return { total: overrides.logBetweenTotal ?? 2, latest: null, all: [], hash: "" };
         }),
-        diff: mock(async (_args: string[]) => {
+        // The only raw command is the name-status diff
+        raw: mock(async (_args: string[]) => {
           if (overrides.diffError) throw overrides.diffError;
           return overrides.diffResult ?? "";
         }),
-        raw: mock(async (_args: string[]) => overrides.rawResult ?? ""),
         pull: mock(async () => ({ summary: { changes: 0, insertions: 0, deletions: 0 } })),
       };
     }
@@ -1995,7 +1994,6 @@ describe("IncrementalUpdateCoordinator", () => {
 
       const mockGit = makeGitMock({
         diffError: new Error("fatal: unknown object abc123"),
-        rawResult: "src/a.ts\nsrc/b.ts\nsrc/c.ts\n",
       });
       const gitFactory = mock((_path: string) => mockGit);
 

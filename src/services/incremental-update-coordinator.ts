@@ -909,6 +909,7 @@ export class IncrementalUpdateCoordinator {
    * clone is fetched first so the local state reflects the remote HEAD.
    *
    * @returns `null` when there are no new changes, otherwise the head commit and comparison.
+   * @throws {GitPullError} If the complete list of changes cannot be determined
    */
   private async buildLocalGitComparison(
     localPath: string,
@@ -927,7 +928,7 @@ export class IncrementalUpdateCoordinator {
       try {
         // Fetch with depth 100: covers most incremental update windows.
         // When the base commit falls outside this depth (e.g., very infrequent updates),
-        // the diff will fail and the catch block below falls back to a full file rescan.
+        // the diff may fail, and the update is then refused.
         await git.fetch(["origin", branch, "--depth", "100"]);
         logger.debug({ localPath, branch }, "Fetched latest from remote for change detection");
       } catch (err) {
@@ -957,29 +958,7 @@ export class IncrementalUpdateCoordinator {
     };
 
     // Get changed files between last indexed commit and new HEAD
-    let diffOutput: string;
-    try {
-      diffOutput = await git.diff(["--name-status", lastIndexedCommitSha, headSha]);
-    } catch {
-      // Base commit not reachable (shallow clone or history rewrite).
-      // List all tracked files and mark them as modified to force a full rescan.
-      logger.warn(
-        { localPath, lastIndexedCommitSha },
-        "Base commit unreachable (shallow clone depth exceeded), falling back to full file rescan"
-      );
-      try {
-        const lsFilesOutput = await git.raw(["ls-files"]);
-        diffOutput = lsFilesOutput
-          .split("\n")
-          .filter((f) => f.trim())
-          .map((f) => `M\t${f.trim()}`)
-          .join("\n");
-      } catch {
-        diffOutput = "";
-      }
-    }
-
-    const files = this.parseNameStatus(diffOutput);
+    const files = await this.listChangedFilesFromClone(localPath, lastIndexedCommitSha, headSha);
 
     // Count commits between base and head (best-effort)
     let totalCommits = 1;
@@ -1003,9 +982,8 @@ export class IncrementalUpdateCoordinator {
   /**
    * List every file that differs between two commits, using the local clone.
    *
-   * Replaces a truncated GitHub comparison. Unlike `buildLocalGitComparison` it
-   * has no fallback: an incomplete list would advance the indexed commit past
-   * changes that were never processed, so any failure refuses the update.
+   * There is no fallback: an incomplete list would advance the indexed commit
+   * past changes that were never processed, so any failure refuses the update.
    *
    * @throws {GitPullError} If the clone cannot produce the diff
    */
@@ -1030,9 +1008,8 @@ export class IncrementalUpdateCoordinator {
       const message = error instanceof Error ? error.message.trim() : String(error);
       throw new GitPullError(
         localPath,
-        `GitHub returned a truncated change list and the local clone could not provide the ` +
-          `complete one (${message}). Retry, or run a full re-index with ` +
-          `'pk-mcp update <repo> --force'`
+        `could not list all files changed since the last indexed commit (${message}). ` +
+          `Retry, or run a full re-index with 'pk-mcp update <repo> --force'`
       );
     }
   }
