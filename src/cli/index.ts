@@ -266,7 +266,9 @@ program
   )
   .action(async () => {
     try {
-      await autoUpdateCommand(() => initializeDependencies({ exitOnSignal: false }));
+      await autoUpdateCommand(() =>
+        initializeDependencies({ exitOnSignal: false, requireGraph: true })
+      );
     } catch (error) {
       handleCommandError(error);
     }

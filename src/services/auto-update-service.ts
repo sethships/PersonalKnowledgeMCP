@@ -2,9 +2,10 @@
  * Automatic index updates on a fixed period (issue #607).
  *
  * A thin scheduler around the normal incremental update. Once per period, for
- * each repository, it compares the indexed commit with the tracked branch and
- * calls the injected update function only when they differ. It contains no
- * update logic of its own and never uses force, repair or reset paths.
+ * each repository, it compares the indexed commit with the current one (the tip
+ * of the tracked remote branch, or HEAD of a local checkout) and calls the
+ * injected update function only when they differ. It contains no update logic of
+ * its own and never uses force, repair or reset paths.
  *
  * @module services/auto-update-service
  */
@@ -155,7 +156,7 @@ function errorText(error: unknown): string {
 }
 
 /** Git client that never prompts, never opens a login window and never hangs. */
-function backgroundGit(path?: string): SimpleGit {
+function backgroundGit(path?: string, env: Record<string, string> = {}): SimpleGit {
   return simpleGit({
     ...(path !== undefined && { baseDir: path }),
     timeout: { block: GIT_TIMEOUT_MS },
@@ -163,7 +164,55 @@ function backgroundGit(path?: string): SimpleGit {
     ...process.env,
     GIT_TERMINAL_PROMPT: "0",
     GCM_INTERACTIVE: "never",
+    ...env,
   });
+}
+
+/**
+ * Environment that gives one git call the credential for `url`.
+ *
+ * Process arguments are typically readable by other users of the host, the
+ * environment is not, so the token does not go into the URL.
+ *
+ * @param url - Repository URL without credentials
+ * @param credentials - Configured tokens
+ * @param gitVersion - Installed git version
+ * @returns Variables to add, empty when no token applies to the URL
+ * @throws {Error} If a token applies and git is too old to read these variables. Older
+ *   versions ignore them, which would look like a rejected token.
+ */
+export function credentialEnv(
+  url: string,
+  credentials: GitAuthUrlOptions,
+  gitVersion: { major: number; minor: number }
+): Record<string, string> {
+  const authenticated = buildAuthenticatedGitUrl(url, credentials);
+  if (authenticated === url) return {};
+  const { major, minor } = gitVersion;
+  if (major < 2 || (major === 2 && minor < 31)) {
+    throw new Error(
+      `Checking a repository with a token needs git 2.31 or later, found ${major}.${minor}`
+    );
+  }
+  const { username, password } = new URL(authenticated);
+  const pair = `${decodeURIComponent(username)}:${decodeURIComponent(password)}`;
+  // Append to settings the user already passes this way
+  const index = Number(process.env["GIT_CONFIG_COUNT"] ?? 0);
+  return {
+    GIT_CONFIG_COUNT: String(index + 1),
+    [`GIT_CONFIG_KEY_${index}`]: `http.${url}.extraHeader`,
+    [`GIT_CONFIG_VALUE_${index}`]: `Authorization: Basic ${Buffer.from(pair).toString("base64")}`,
+  };
+}
+
+/** "2 file error(s), first: path: message", or nothing without errors. */
+function describeErrors(
+  kind: string,
+  errors: readonly { path: string; error: string }[]
+): string[] {
+  const first = errors[0];
+  if (!first) return [];
+  return [`${errors.length} ${kind} error(s), first: ${first.path}: ${errorText(first.error)}`];
 }
 
 /** Tip of a branch on a remote (URL or remote name). One `git ls-remote`, nothing is fetched. */
@@ -235,13 +284,18 @@ export class AutoUpdateService {
         const result = await this.checkRepository(name);
         const checkedAt = this.timestamp();
         repositories[name] = { ...result, checkedAt };
-        if (result.outcome === "failed") {
+        // Files that failed in an otherwise successful update are not retried, because
+        // the commit counts as indexed. The next check would erase the only trace.
+        if (result.outcome === "failed" || (result.outcome === "updated" && result.detail)) {
           lastError = {
             at: checkedAt,
             repository: name,
             message: result.detail ?? "Unknown error",
           };
-          this.logger.error({ repository: name, detail: result.detail }, "Automatic update failed");
+          this.logger.error(
+            { repository: name, outcome: result.outcome, detail: result.detail },
+            "Automatic update reported errors"
+          );
         }
       }
     } catch (error) {
@@ -276,7 +330,7 @@ export class AutoUpdateService {
           outcome: "skipped",
           detail:
             `Update in progress since ${repo.updateStartedAt ?? "an unknown time"}. If no update ` +
-            `is running, it was interrupted: run 'pk-mcp reset-update ${name}'`,
+            `is running, it was interrupted: run 'pk-mcp reset-update ${name} --recover'`,
         };
       }
       if (repo.status !== "ready") {
@@ -302,11 +356,8 @@ export class AutoUpdateService {
 
   /** Repository cloned by this tool: compare with the remote branch. */
   private async checkRemote(repo: RepositoryInfo, url: string): Promise<CheckResult> {
-    const tip = await remoteTip(
-      backgroundGit(),
-      buildAuthenticatedGitUrl(url, this.options.credentials ?? {}),
-      repo.branch
-    );
+    const env = credentialEnv(url, this.options.credentials ?? {}, await backgroundGit().version());
+    const tip = await remoteTip(backgroundGit(undefined, env), url, repo.branch);
     return this.updateTo(repo, tip);
   }
 
@@ -324,10 +375,10 @@ export class AutoUpdateService {
     if (repo.lastIndexedCommitSha === commit) return { outcome: "current" };
 
     const result = await this.options.update(repo.name);
-    const firstError = result.errors[0];
-    const errors = firstError
-      ? `${result.errors.length} file error(s), first: ${firstError.path}: ${errorText(firstError.error)}`
-      : undefined;
+    const errors = [
+      ...describeErrors("file", result.errors),
+      ...describeErrors("graph", result.stats.graph?.graphErrors ?? []),
+    ].join("; ");
 
     if (result.status === "updated") {
       return { outcome: "updated", ...(errors && { detail: errors }) };

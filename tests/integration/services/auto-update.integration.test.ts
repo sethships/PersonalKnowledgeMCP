@@ -9,7 +9,9 @@
 /* eslint-disable @typescript-eslint/await-thenable */
 
 import {
+  afterAll,
   afterEach,
+  beforeAll,
   beforeEach,
   describe,
   expect,
@@ -20,9 +22,12 @@ import {
   type Mock,
 } from "bun:test";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { stripVTControlCharacters } from "node:util";
 import { autoUpdateCommand } from "../../../src/cli/commands/auto-update-command.js";
 import { statusCommand } from "../../../src/cli/commands/status-command.js";
 import { formatAutoUpdateStatus } from "../../../src/cli/output/formatters.js";
@@ -36,11 +41,13 @@ import {
   AUTO_UPDATE_INTERVAL_ENV,
   AutoUpdateService,
   acquireAutoUpdateLock,
+  credentialEnv,
   parseAutoUpdateInterval,
   readAutoUpdateStatus,
   type AutoUpdateServiceOptions,
 } from "../../../src/services/auto-update-service.js";
 import type { GitHubClient } from "../../../src/services/github-client-types.js";
+import type { CoordinatorResult } from "../../../src/services/incremental-update-coordinator-types.js";
 import { ConcurrentUpdateError } from "../../../src/services/incremental-update-coordinator-errors.js";
 import { IncrementalUpdateCoordinator } from "../../../src/services/incremental-update-coordinator.js";
 import { IncrementalUpdatePipeline } from "../../../src/services/incremental-update-pipeline.js";
@@ -57,10 +64,27 @@ describe("automatic index updates", () => {
   const processChanges = spyOn(IncrementalUpdatePipeline.prototype, "processChanges");
   const upsertDocuments = mock(async () => {});
 
+  // Personal git settings (signing, hooks, credential helpers) and real tokens must
+  // not reach these tests. The code under test inherits process.env as well.
+  const savedEnv = { ...process.env };
+
+  beforeAll(() => {
+    for (const key of Object.keys(process.env)) {
+      if (key.startsWith("GIT_") || key === "GITHUB_PAT") delete process.env[key];
+    }
+    process.env["GIT_CONFIG_NOSYSTEM"] = "1";
+  });
+
+  afterAll(() => {
+    for (const key of Object.keys(process.env)) if (!(key in savedEnv)) delete process.env[key];
+    Object.assign(process.env, savedEnv);
+    processChanges.mockRestore();
+  });
+
   function git(cwd: string, ...args: string[]): string {
     const result = Bun.spawnSync(
       ["git", "-c", "user.name=Test", "-c", "user.email=test@example.com", ...args],
-      { cwd }
+      { cwd, env: process.env, timeout: 30_000 }
     );
     if (result.exitCode !== 0) throw new Error(result.stderr.toString());
     return result.stdout.toString().trim();
@@ -79,6 +103,48 @@ describe("automatic index updates", () => {
     const sha = await commit(join(root, `${name}-author`), file);
     git(join(root, `${name}-author`), "push", "origin", "main");
     return sha;
+  }
+
+  /**
+   * Git server that knows one branch and only answers requests with a credential.
+   * `requests` lists what it was asked, with the decoded credential.
+   *
+   * node:http, because the MCP HTTP transport replaces the global Response for the
+   * whole test process, and Bun.serve then loses the content type git needs.
+   */
+  async function privateRemote(sha: string | undefined): Promise<{
+    url: string;
+    requests: string[];
+    reject: () => void;
+    stop: () => void;
+  }> {
+    const pkt = (s: string): string => (s.length + 4).toString(16).padStart(4, "0") + s;
+    const requests: string[] = [];
+    let accept = true;
+    const server = createServer((request, response) => {
+      const auth = request.headers.authorization;
+      requests.push(`${request.method} ${request.url} ${auth ? atob(auth.slice(6)) : "-"}`);
+      if (!auth || !accept) {
+        response.writeHead(401, { "WWW-Authenticate": 'Basic realm="test"' }).end();
+        return;
+      }
+      response
+        .writeHead(200, { "Content-Type": "application/x-git-upload-pack-advertisement" })
+        .end(
+          `${pkt("# service=git-upload-pack\n")}0000` +
+            `${pkt(`${sha} refs/heads/main\0 agent=test\n`)}0000`
+        );
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    return {
+      url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/o/r.git`,
+      requests,
+      reject: () => (accept = false),
+      stop: () => {
+        server.closeAllConnections();
+        server.close();
+      },
+    };
   }
 
   /** Create a bare remote with one commit, clone it and register the clone as indexed. */
@@ -132,6 +198,8 @@ describe("automatic index updates", () => {
     initializeLogger({ level: "silent", format: "json" });
     root = await mkdtemp(join(tmpdir(), "pk-auto-update-"));
     dataPath = join(root, "data");
+    await writeFile(join(root, "gitconfig"), "");
+    process.env["GIT_CONFIG_GLOBAL"] = join(root, "gitconfig");
     RepositoryMetadataStoreImpl.resetInstance();
     store = RepositoryMetadataStoreImpl.getInstance(dataPath);
     processChanges.mockClear();
@@ -298,6 +366,119 @@ describe("automatic index updates", () => {
       );
     });
 
+    it("keeps the error of a partly failed update after the next check", async () => {
+      const repo = await register("app");
+      const pushed = await pushCommit("app", "second.ts");
+      const stats = {
+        filesAdded: 1,
+        filesModified: 0,
+        filesDeleted: 0,
+        chunksUpserted: 1,
+        chunksDeleted: 0,
+        durationMs: 1,
+      };
+      const errors = [{ path: "second.ts", error: "store failed" }];
+      // As the coordinator does: the commit counts as indexed, the file is not retried
+      const update = async (): Promise<CoordinatorResult> => {
+        await store.updateRepository({ ...repo, lastIndexedCommitSha: pushed });
+        return { status: "updated", stats, errors, durationMs: 1 };
+      };
+
+      expect((await service({ update }).checkAll()).repositories["app"]?.outcome).toBe("updated");
+      const next = await service({ update }).checkAll();
+
+      expect(next.repositories["app"]?.outcome).toBe("current");
+      expect(next.lastError).toMatchObject({
+        repository: "app",
+        message: "1 file error(s), first: second.ts: store failed",
+      });
+    });
+
+    it("reports graph errors, which the pipeline keeps apart from file errors", async () => {
+      await register("app");
+      await pushCommit("app", "second.ts");
+      const update = async (): Promise<CoordinatorResult> => ({
+        status: "updated",
+        stats: {
+          filesAdded: 1,
+          filesModified: 0,
+          filesDeleted: 0,
+          chunksUpserted: 1,
+          chunksDeleted: 0,
+          durationMs: 1,
+          graph: {
+            graphNodesCreated: 0,
+            graphNodesDeleted: 0,
+            graphRelationshipsCreated: 0,
+            graphRelationshipsDeleted: 0,
+            graphFilesProcessed: 0,
+            graphFilesSkipped: 0,
+            graphErrors: [{ path: "second.ts", error: "connection lost", operation: "ingest" }],
+          },
+        },
+        errors: [],
+        durationMs: 1,
+      });
+      const status = await service({ update }).checkAll();
+      const message = "1 graph error(s), first: second.ts: connection lost";
+      expect(status.repositories["app"]).toMatchObject({ outcome: "updated", detail: message });
+      expect(status.lastError?.message).toBe(message);
+    });
+
+    it("authenticates with one request for refs and hides the token", async () => {
+      const repo = await register("app");
+      const remote = await privateRemote(repo.lastIndexedCommitSha);
+      const trace = join(root, "trace.log");
+      process.env["GIT_TRACE"] = trace;
+      try {
+        await store.updateRepository({ ...repo, url: remote.url });
+        const checker = service({ credentials: { gitPat: "tok123" } });
+        expect((await checker.checkAll()).repositories["app"]?.outcome).toBe("current");
+        expect(remote.requests).toEqual(["GET /o/r.git/info/refs?service=git-upload-pack tok123:"]);
+        // Git traces the arguments of every process it starts
+        const commands = await Bun.file(trace).text();
+        expect(commands).toContain("ls-remote");
+        expect(commands).not.toContain("tok123");
+
+        remote.reject();
+        expect((await checker.checkAll()).repositories["app"]?.outcome).toBe("failed");
+        const record = await Bun.file(join(dataPath, "auto-update-status.json")).text();
+        expect(record).not.toContain("tok123");
+      } finally {
+        delete process.env["GIT_TRACE"];
+        remote.stop();
+      }
+    });
+
+    it("needs git 2.31 only for repositories with a token", () => {
+      const url = "https://git.example.com/o/r.git";
+      const credentials = { gitPat: "tok123" };
+      expect(() => credentialEnv(url, credentials, { major: 2, minor: 30 })).toThrow(
+        "git 2.31 or later"
+      );
+      expect(credentialEnv(url, {}, { major: 2, minor: 30 })).toEqual({});
+      expect(credentialEnv(url, credentials, { major: 3, minor: 0 })).toEqual({
+        GIT_CONFIG_COUNT: "1",
+        GIT_CONFIG_KEY_0: `http.${url}.extraHeader`,
+        GIT_CONFIG_VALUE_0: `Authorization: Basic ${btoa("tok123:")}`,
+      });
+    });
+
+    it("keeps git settings the user passes in the environment", () => {
+      process.env["GIT_CONFIG_COUNT"] = "2";
+      try {
+        const env = credentialEnv(
+          "https://github.com/o/r.git",
+          { githubPat: "tok123" },
+          { major: 2, minor: 31 }
+        );
+        expect(env["GIT_CONFIG_COUNT"]).toBe("3");
+        expect(env["GIT_CONFIG_KEY_2"]).toBe("http.https://github.com/o/r.git.extraHeader");
+      } finally {
+        delete process.env["GIT_CONFIG_COUNT"];
+      }
+    });
+
     it("keeps credentials out of the status record", async () => {
       await register("app");
       await pushCommit("app", "second.ts");
@@ -322,8 +503,28 @@ describe("automatic index updates", () => {
 
       expect(status.repositories["app"]?.outcome).toBe("skipped");
       expect(status.repositories["app"]?.detail).toContain("since 2020-01-01T00:00:00.000Z");
+      // Without --recover the command sets the status to error, which is skipped too
+      expect(status.repositories["app"]?.detail).toContain("pk-mcp reset-update app --recover");
       expect(await store.getRepository("app")).toEqual(busy);
       expect(processChanges).not.toHaveBeenCalled();
+    });
+
+    it("skips a repository that was removed while another one was updated", async () => {
+      await register("a");
+      await register("b");
+      await pushCommit("a", "second.ts");
+      const status = await service({
+        update: async (name) => {
+          await store.removeRepository("b");
+          return coordinator.updateRepository(name);
+        },
+      }).checkAll();
+      expect(status.repositories["a"]?.outcome).toBe("updated");
+      expect(status.repositories["b"]).toMatchObject({
+        outcome: "skipped",
+        detail: "No longer registered",
+      });
+      expect(status.lastError).toBeUndefined();
     });
 
     it("skips repositories in error and folders without git history", async () => {
@@ -349,6 +550,7 @@ describe("automatic index updates", () => {
 
     it("updates when HEAD moved and leaves the checkout alone", async () => {
       const repo = await register("app", "local-git");
+      await pushCommit("app", "remote.ts"); // A fetch or pull would now change the checkout
       const local = await commit(repo.localPath, "local.ts");
       const before = checkoutState(repo.localPath);
 
@@ -392,8 +594,10 @@ describe("automatic index updates", () => {
       const repo = await register("app", "local-git");
       git(repo.localPath, "switch", "-c", "feature");
       const head = await commit(repo.localPath, "feature.ts");
+      const before = checkoutState(repo.localPath);
       await service().checkAll();
       expect(await indexedCommit("app")).toBe(head);
+      expect(checkoutState(repo.localPath)).toBe(before);
     });
   });
 
@@ -401,6 +605,7 @@ describe("automatic index updates", () => {
     it("finishes the running update on stop and leaves the rest for later", async () => {
       await register("a");
       await register("b");
+      const before = await service().checkAll();
       const pushed = await pushCommit("a", "second.ts");
       await pushCommit("b", "second.ts");
       const controller = new AbortController();
@@ -412,9 +617,37 @@ describe("automatic index updates", () => {
       }).run(controller.signal);
       expect(await indexedCommit("a")).toBe(pushed);
       expect((await store.getRepository("a"))?.updateInProgress).toBe(false);
-      expect(Object.keys((await readAutoUpdateStatus(dataPath))?.repositories ?? {})).toEqual([
-        "a",
-      ]);
+      const after = (await readAutoUpdateStatus(dataPath))?.repositories;
+      expect(after?.["a"]?.outcome).toBe("updated");
+      expect(after?.["b"]).toEqual(before.repositories["b"]);
+    });
+
+    it("counts the check itself towards the period and does not overlap checks", async () => {
+      const controller = new AbortController();
+      const sleeps: number[] = [];
+      const minutes = [2, 7];
+      let clock = 0;
+      let active = 0;
+      await service({
+        now: () => clock,
+        repositoryService: {
+          listRepositories: async () => {
+            expect(++active).toBe(1);
+            clock += (minutes[sleeps.length] ?? 0) * 60_000;
+            return [];
+          },
+          getRepository: async () => null,
+        },
+        onCheck: () => active--,
+        sleep: async (ms) => {
+          sleeps.push(ms);
+          clock += ms;
+          if (sleeps.length === 2) controller.abort();
+        },
+      }).run(controller.signal);
+      expect(sleeps).toEqual([180_000, 0]);
+      // checkAll records errors instead of throwing, a failed expectation included
+      expect((await readAutoUpdateStatus(dataPath))?.lastError).toBeUndefined();
     });
 
     it("keeps running after a failed check and passes on timer errors", async () => {
@@ -477,7 +710,7 @@ describe("automatic index updates", () => {
     beforeEach(() => {
       output = [];
       log = spyOn(console, "log").mockImplementation((...args: unknown[]) => {
-        output.push(args.join(" "));
+        output.push(stripVTControlCharacters(args.join(" ")));
       });
     });
 
@@ -485,7 +718,34 @@ describe("automatic index updates", () => {
       log.mockRestore();
       if (savedInterval === undefined) delete Bun.env[AUTO_UPDATE_INTERVAL_ENV];
       else Bun.env[AUTO_UPDATE_INTERVAL_ENV] = savedInterval;
+      delete Bun.env["GIT_PAT"];
     });
+
+    /** Start the command, wait for its first check, run `body`, then stop it with `signal`. */
+    async function whileRunning(
+      deps: CliDependencies,
+      signal: "SIGINT" | "SIGTERM" | "SIGHUP",
+      body: () => Promise<void> = async () => {}
+    ): Promise<void> {
+      const listeners = process.listenerCount(signal);
+      let ended = false;
+      let handled = false;
+      const running = autoUpdateCommand(async () => deps).finally(() => (ended = true));
+      running.catch(() => {}); // Reported by the await below
+      try {
+        // The summary line starts with the time of the check
+        while (!ended && !output.some((line) => /^\d{4}-.*Z /.test(line))) await Bun.sleep(20);
+        if (!ended) await body();
+      } finally {
+        handled = process.listenerCount(signal) > listeners;
+        // Stop the command in any case, so a missing handler fails below and not by timeout
+        const stopSignal = handled ? signal : "SIGINT";
+        if (!ended) process.emit(stopSignal, stopSignal);
+        await running;
+      }
+      expect(handled).toBe(true);
+      expect(process.listenerCount(signal)).toBe(listeners);
+    }
 
     function dependencies(healthy = true): CliDependencies {
       return {
@@ -508,17 +768,66 @@ describe("automatic index updates", () => {
       expect(initialize).not.toHaveBeenCalled();
     });
 
-    it("checks until interrupted, then releases the lock and the graph connection", async () => {
+    // No service is contacted: both cases end before the dependencies are created
+    it.each([
+      ["0", 0, "disabled"],
+      ["", 0, "disabled"],
+      ["often", 1, "got 'often'"],
+    ])("exits for the setting '%s' with code %d", (value, code, text) => {
+      const result = Bun.spawnSync(
+        [process.execPath, join(import.meta.dir, "../../../src/cli/index.ts"), "auto-update"],
+        {
+          cwd: root,
+          env: { ...process.env, [AUTO_UPDATE_INTERVAL_ENV]: value },
+          timeout: 30_000,
+        }
+      );
+      expect(result.stdout.toString() + result.stderr.toString()).toContain(text);
+      expect(result.exitCode).toBe(code);
+    });
+
+    it("turns off git prompts before anything can run git", async () => {
+      Bun.env[AUTO_UPDATE_INTERVAL_ENV] = "5";
+      delete process.env["GIT_TERMINAL_PROMPT"];
+      delete process.env["GCM_INTERACTIVE"];
+      let seen: (string | undefined)[] = [];
+      await expect(
+        autoUpdateCommand(async () => {
+          seen = [process.env["GIT_TERMINAL_PROMPT"], process.env["GCM_INTERACTIVE"]];
+          throw new Error("stop here");
+        })
+      ).rejects.toThrow("stop here");
+      expect(seen).toEqual(["0", "never"]);
+    });
+
+    it("sends the configured token to the remote", async () => {
+      const repo = await register("app");
+      const remote = await privateRemote(repo.lastIndexedCommitSha);
+      try {
+        await store.updateRepository({ ...repo, url: remote.url });
+        Bun.env[AUTO_UPDATE_INTERVAL_ENV] = "5";
+        Bun.env["GIT_PAT"] = "tok123";
+        await whileRunning(dependencies(), "SIGINT");
+        expect(output.join("\n")).toContain("1 current");
+        expect(remote.requests.join("\n")).toContain("tok123:");
+      } finally {
+        remote.stop();
+      }
+    });
+
+    // SIGHUP: the terminal was closed
+    it.each(["SIGINT", "SIGHUP"] as const)("checks until %s, then cleans up", async (signal) => {
       await register("app");
       const pushed = await pushCommit("app", "second.ts");
       Bun.env[AUTO_UPDATE_INTERVAL_ENV] = "5";
       const deps = dependencies();
-      const running = autoUpdateCommand(async () => deps);
-      while (!output.some((line) => line.includes("1 updated"))) await Bun.sleep(20);
-      await expect(autoUpdateCommand(async () => deps)).rejects.toThrow("already running");
-      process.emit("SIGINT", "SIGINT");
-      await running;
+      const refused = dependencies();
+      await whileRunning(deps, signal, async () => {
+        await expect(autoUpdateCommand(async () => refused)).rejects.toThrow("already running");
+      });
 
+      expect(refused.graphAdapter?.disconnect).toHaveBeenCalledTimes(1);
+      expect(output.join("\n")).toContain("1 updated");
       expect(await indexedCommit("app")).toBe(pushed);
       expect(output).toContain("  app: updated");
       expect(deps.graphAdapter?.disconnect).toHaveBeenCalledTimes(1);
@@ -529,10 +838,8 @@ describe("automatic index updates", () => {
       await register("app");
       await pushCommit("app", "second.ts");
       Bun.env[AUTO_UPDATE_INTERVAL_ENV] = "5";
-      const running = autoUpdateCommand(async () => dependencies(false));
-      while (!output.some((line) => line.includes("1 failed"))) await Bun.sleep(20);
-      process.emit("SIGTERM", "SIGTERM");
-      await running;
+      await whileRunning(dependencies(false), "SIGTERM");
+      expect(output.join("\n")).toContain("1 failed");
       expect(output.join("\n")).toContain("ChromaDB is not reachable");
       expect(processChanges).not.toHaveBeenCalled();
     });
@@ -542,6 +849,11 @@ describe("automatic index updates", () => {
       const deps = dependencies();
       await statusCommand({}, deps);
       expect(output.join("\n")).not.toContain("Automatic Updates");
+      for (const metrics of [false, true]) {
+        output.length = 0;
+        await statusCommand({ json: true, metrics }, deps);
+        expect(JSON.parse(output.join("\n"))).not.toHaveProperty("autoUpdate");
+      }
 
       await commit(join(root, "app-clone"), "second.ts");
       const status = await service().checkAll();
@@ -559,20 +871,22 @@ describe("automatic index updates", () => {
 
     it("formats overdue checks and the last error", () => {
       const at = "2026-01-01T00:00:00.000Z";
-      const text = formatAutoUpdateStatus(
-        {
-          intervalMinutes: 5,
-          lastCheckAt: at,
-          repositories: {
-            good: { outcome: "current", checkedAt: at },
-            bad: { outcome: "failed", checkedAt: at, detail: "no route" },
+      const text = stripVTControlCharacters(
+        formatAutoUpdateStatus(
+          {
+            intervalMinutes: 5,
+            lastCheckAt: at,
+            repositories: {
+              good: { outcome: "current", checkedAt: at },
+              bad: { outcome: "failed", checkedAt: at, detail: "no route" },
+            },
+            lastError: { at, repository: "bad", message: "no route" },
           },
-          lastError: { at, repository: "bad", message: "no route" },
-        },
-        Date.parse(at) + 11 * 60_000
+          Date.parse(at) + 11 * 60_000
+        )
       );
       expect(text).toContain("Overdue");
-      expect(text).toContain("no route");
+      expect(text).toContain("bad: failed - no route");
       expect(text).toContain("Last error: 2026-01-01 00:00:00 UTC bad: no route");
       expect(text).not.toContain("good");
       expect(
@@ -583,7 +897,7 @@ describe("automatic index updates", () => {
             repositories: {},
             lastError: { at, message: "x" },
           },
-          Date.parse(at)
+          Date.parse(at) + 10 * 60_000
         )
       ).not.toContain("Overdue");
     });

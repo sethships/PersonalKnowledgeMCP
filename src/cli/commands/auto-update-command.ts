@@ -17,6 +17,8 @@ import {
   type AutoUpdateStatus,
 } from "../../services/auto-update-service.js";
 
+const STOP_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
+
 /** One summary line per check, plus one line per repository with something to report. */
 function printCheck(status: AutoUpdateStatus): void {
   const entries = Object.entries(status.repositories);
@@ -34,8 +36,9 @@ function printCheck(status: AutoUpdateStatus): void {
 /**
  * Execute auto-update command
  *
- * Returns at once when the period is 0 or unset. Otherwise runs until SIGINT or
- * SIGTERM; the first signal lets a running update finish, the second one kills.
+ * Returns at once when the period is 0 or unset. Otherwise runs until SIGINT,
+ * SIGTERM or SIGHUP (terminal closed); the first signal lets a running update
+ * finish, a second one of the same kind kills.
  *
  * @param initialize - Creates the CLI dependencies; not called when disabled
  * @throws {Error} If the period is invalid or another checker uses the data directory
@@ -49,17 +52,23 @@ export async function autoUpdateCommand(initialize: () => Promise<CliDependencie
     return;
   }
 
+  // Inherited by every git process, those of the update included: nobody is there
+  // to answer a prompt or a login window
+  process.env["GIT_TERMINAL_PROMPT"] = "0";
+  process.env["GCM_INTERACTIVE"] = "never";
+
   const deps = await initialize();
-  const releaseLock = acquireAutoUpdateLock(deps.dataPath);
+  let releaseLock: (() => void) | undefined;
   const controller = new AbortController();
   const stop = (): void => {
-    console.log("Stopping automatic updates (a running update finishes first)...");
+    // Abort first: after SIGHUP there may be no terminal to write to
     controller.abort();
+    console.log("Stopping automatic updates (a running update finishes first)...");
   };
-  process.once("SIGINT", stop);
-  process.once("SIGTERM", stop);
 
   try {
+    releaseLock = acquireAutoUpdateLock(deps.dataPath);
+    for (const signal of STOP_SIGNALS) process.once(signal, stop);
     const service = new AutoUpdateService({
       repositoryService: deps.repositoryService,
       update: async (name) => {
@@ -78,9 +87,8 @@ export async function autoUpdateCommand(initialize: () => Promise<CliDependencie
     console.log(`Checking for new commits every ${intervalMinutes} minute(s). Ctrl+C stops.`);
     await service.run(controller.signal);
   } finally {
-    process.removeListener("SIGINT", stop);
-    process.removeListener("SIGTERM", stop);
-    releaseLock();
+    for (const signal of STOP_SIGNALS) process.removeListener(signal, stop);
+    releaseLock?.();
     await deps.graphAdapter?.disconnect();
   }
 }

@@ -90,6 +90,12 @@ export interface DependencyOptions {
    * false and disconnect the adapter themselves.
    */
   exitOnSignal?: boolean;
+  /**
+   * Fail when a graph database is configured but not available (default: false).
+   * A long-running command would otherwise update without the graph until it is
+   * restarted, and those commits would stay missing from the graph.
+   */
+  requireGraph?: boolean;
 }
 
 /**
@@ -392,6 +398,8 @@ export async function initializeDependencies(
             relationshipExtractor
           );
           logger.debug("Graph ingestion service initialized");
+        } else if (options?.requireGraph) {
+          throw new Error("health check failed");
         } else {
           logger.warn(
             { adapter: adapterType },
@@ -399,6 +407,12 @@ export async function initializeDependencies(
           );
         }
       } catch (error) {
+        if (options?.requireGraph) {
+          throw new Error(
+            `${adapterDisplayName} is configured but not available: ` +
+              (error instanceof Error ? error.message : String(error))
+          );
+        }
         // Graph database is optional - log warning but don't fail CLI startup
         logger.warn(
           { adapter: adapterType, error: error instanceof Error ? error.message : String(error) },
