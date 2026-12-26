@@ -209,10 +209,11 @@ export async function updateAllCommand(
 
       results.push({ repository: repo.name, result });
     } catch (error) {
-      spinner.fail(chalk.red(`${repo.name} failed`));
+      const message = error instanceof Error ? error.message : String(error);
+      spinner.fail(chalk.red(`${repo.name} failed: ${message}`));
       results.push({
         repository: repo.name,
-        error: error instanceof Error ? error.message : String(error),
+        error: message,
       });
       // Continue to next repository instead of failing entire batch
     }
