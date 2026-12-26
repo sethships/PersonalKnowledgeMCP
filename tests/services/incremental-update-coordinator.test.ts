@@ -614,7 +614,7 @@ describe("IncrementalUpdateCoordinator", () => {
       });
     });
 
-    describe("truncated GitHub comparison (#605)", () => {
+    describe("change list read from the local clone (#605)", () => {
       let cloneDir: string;
       let baseSha: string;
       let headSha: string;
@@ -688,6 +688,27 @@ describe("IncrementalUpdateCoordinator", () => {
         expect(repoState?.lastIndexedCommitSha).toBe(headSha);
       });
 
+      it("should read every change of a local path repository, non-ASCII names included", async () => {
+        seedRepository({
+          ...testRepo,
+          source: "local-git",
+          url: cloneDir,
+          localPath: cloneDir,
+          lastIndexedCommitSha: baseSha,
+        });
+
+        const result = await createCoordinator(4).updateRepository("test-repo");
+
+        expect(result.status).toBe("updated");
+        const calls = (mockUpdatePipeline.processChanges as ReturnType<typeof mock>).mock.calls;
+        const processed = calls[0]?.[0] as FileChange[];
+        expect(processed.toSorted((a, b) => a.path.localeCompare(b.path))).toEqual(
+          allChanges.toSorted((a, b) => a.path.localeCompare(b.path))
+        );
+        expect(gitPull).not.toHaveBeenCalled();
+        expect(repoState?.lastIndexedCommitSha).toBe(headSha);
+      });
+
       it("should apply the limit to the complete list", async () => {
         const error = await createCoordinator(3)
           .updateRepository("test-repo")
@@ -698,10 +719,18 @@ describe("IncrementalUpdateCoordinator", () => {
         expect(mockUpdatePipeline.processChanges).not.toHaveBeenCalled();
       });
 
-      it("should refuse the update when the complete list is unavailable", async () => {
-        // The last indexed commit is not in the clone, so no full diff is possible
+      it.each([
+        ["GitHub", testRepo.url],
+        ["local path", undefined],
+      ])("should refuse the update when no full diff is possible: %s", async (_case, url) => {
+        // The last indexed commit is not in the clone
         const missingSha = "abc123def456abc123def456abc123def456abc1";
-        seedRepository({ ...testRepo, localPath: cloneDir, lastIndexedCommitSha: missingSha });
+        seedRepository({
+          ...testRepo,
+          url: url ?? cloneDir,
+          localPath: cloneDir,
+          lastIndexedCommitSha: missingSha,
+        });
 
         const error = await createCoordinator(500)
           .updateRepository("test-repo")
@@ -1956,7 +1985,7 @@ describe("IncrementalUpdateCoordinator", () => {
       expect(customPull.mock.calls.length).toBe(0);
     });
 
-    it("(c) should fall back to ls-files when base commit is unreachable", async () => {
+    it("(c) should refuse the update when the base commit is unreachable (#605)", async () => {
       const gitLabRepo: RepositoryInfo = {
         ...testRepo,
         url: "https://gitlab.com/owner/repo.git",
@@ -1982,17 +2011,11 @@ describe("IncrementalUpdateCoordinator", () => {
         }
       );
 
-      const result = await coordinator2.updateRepository("test-repo");
+      const error = await coordinator2.updateRepository("test-repo").catch((e: unknown) => e);
 
-      expect(result.status).toBe("updated");
-      // ls-files fallback: all 3 files treated as modified
-      const pipelineCalls = (mockUpdatePipeline.processChanges as ReturnType<typeof mock>).mock
-        .calls;
-      const changes = pipelineCalls[pipelineCalls.length - 1]?.[0] as
-        | { path: string; status: string }[]
-        | undefined;
-      expect(changes?.length).toBe(3);
-      expect(changes?.every((f) => f.status === "modified")).toBe(true);
+      // A list of the current files would miss deletions, so there is no fallback
+      expect(error).toBeInstanceOf(GitPullError);
+      expect(mockUpdatePipeline.processChanges).not.toHaveBeenCalled();
     });
 
     it("(d) should parse renamed files from diff output", async () => {
