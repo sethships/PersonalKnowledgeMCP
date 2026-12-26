@@ -585,14 +585,16 @@ export class IncrementalUpdatePipeline {
   /**
    * Select the changes that `processChanges` would process.
    *
-   * Every status is matched on `change.path`: a deletion of an indexable file is
-   * selected, and a rename is selected (as one change) by its new path only.
+   * Every status is matched on `change.path`, so a deletion of an indexable file is
+   * selected. A rename out of the indexable set (new path skipped, old path
+   * indexable) is returned as a deletion of the old path. Each change yields at
+   * most one entry, so the count equals the number of changes processed.
    * Static so the coordinator can apply the same filter to its change limit.
    *
    * @param changes - Raw list of file changes
    * @param includeExtensions - Extensions to include (empty array falls back to defaults)
    * @param excludePatterns - Exclusion patterns (gitignore syntax)
-   * @returns The subset of changes that would be processed, in order
+   * @returns The changes that would be processed, in order
    */
   static selectProcessableChanges(
     changes: FileChange[],
@@ -600,9 +602,15 @@ export class IncrementalUpdatePipeline {
     excludePatterns: string[]
   ): FileChange[] {
     const ig = ignore().add(excludePatterns);
-    return changes.filter((change) =>
-      IncrementalUpdatePipeline.shouldProcessFile(change.path, includeExtensions, ig)
-    );
+    const isIndexable = (path: string): boolean =>
+      IncrementalUpdatePipeline.shouldProcessFile(path, includeExtensions, ig);
+    return changes.flatMap((change): FileChange[] => {
+      if (isIndexable(change.path)) return [change];
+      if (change.status === "renamed" && change.previousPath && isIndexable(change.previousPath)) {
+        return [{ path: change.previousPath, status: "deleted" }];
+      }
+      return [];
+    });
   }
 
   /**
@@ -664,7 +672,8 @@ export class IncrementalUpdatePipeline {
    *
    * Handles both ingest and delete operations for the knowledge graph.
    * Graph failures are logged but don't block ChromaDB updates (degraded mode).
-   * Only TypeScript/JavaScript files are processed for graph extraction.
+   * Only files supported by EntityExtractor are ingested here; document files are
+   * ingested in a batch elsewhere, but their deletions are handled here.
    *
    * @param operation - Type of graph operation: 'ingest' or 'delete'
    * @param file - File information with path and optional content
@@ -682,8 +691,10 @@ export class IncrementalUpdatePipeline {
       return;
     }
 
-    // Skip files that aren't supported for entity extraction
-    if (!EntityExtractor.isSupported(file.path)) {
+    // Skip files that aren't supported for entity extraction. Deletions of document
+    // files still go through: `deleteFileData` also removes their Document nodes.
+    const isDocumentDelete = operation === "delete" && this.isDocumentFile(file.path);
+    if (!EntityExtractor.isSupported(file.path) && !isDocumentDelete) {
       graphStats.graphFilesSkipped++;
       return;
     }
