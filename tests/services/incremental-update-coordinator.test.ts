@@ -13,6 +13,7 @@ import type {
   GitHubClient,
   CommitInfo,
   CommitComparison,
+  FileChange,
 } from "../../src/services/github-client-types.js";
 import type { RepositoryMetadataService, RepositoryInfo } from "../../src/repositories/types.js";
 import type { IncrementalUpdatePipeline } from "../../src/services/incremental-update-pipeline.js";
@@ -537,6 +538,74 @@ describe("IncrementalUpdateCoordinator", () => {
       await expect(customCoordinator.updateRepository("test-repo")).rejects.toThrow(
         ChangeThresholdExceededError
       );
+    });
+
+    describe("change file threshold counts only processable files (#605)", () => {
+      const threshold = 3;
+
+      /** Run an update over `files` with a limit of `threshold`. */
+      async function runWithChanges(files: FileChange[]): Promise<unknown> {
+        mockGitHubClient.compareCommits = mock(async () => ({ ...comparison, files }));
+        const limited = new IncrementalUpdateCoordinator(
+          mockGitHubClient,
+          mockRepositoryService,
+          mockUpdatePipeline,
+          { changeFileThreshold: threshold, customGitPull: mock(async () => {}) }
+        );
+        return limited.updateRepository("test-repo").catch((error: unknown) => error);
+      }
+
+      it("should not count files the pipeline would skip", async () => {
+        const files: FileChange[] = [
+          // At the limit: three indexable changes
+          { path: "src/a.ts", status: "added" },
+          { path: "src/b.ts", status: "modified" },
+          { path: "src/c.ts", status: "deleted" },
+          // Not indexable: extension not included, excluded path, rename to a skipped extension
+          { path: "assets/logo.png", status: "added" },
+          { path: "bun.lock", status: "modified" },
+          { path: "assets/old.png", status: "deleted" },
+          { path: "dist/bundle.js", status: "added" },
+          { path: "src/d.bak", status: "renamed", previousPath: "src/d.ts" },
+        ];
+
+        expect(await runWithChanges(files)).toMatchObject({ status: "updated" });
+        // The full diff still reaches the pipeline, which owns filtering and filter stats
+        expect(mockUpdatePipeline.processChanges).toHaveBeenCalledWith(files, expect.anything());
+      });
+
+      it("should count deletions and renames of indexable files and explain the refusal", async () => {
+        const error = await runWithChanges([
+          { path: "src/a.ts", status: "added" },
+          { path: "src/b.ts", status: "modified" },
+          { path: "src/c.ts", status: "deleted" },
+          { path: "src/d.ts", status: "renamed", previousPath: "src/old-d.ts" },
+          { path: "assets/logo.png", status: "added" },
+        ]);
+
+        expect(error).toBeInstanceOf(ChangeThresholdExceededError);
+        const { changeCount, message } = error as ChangeThresholdExceededError;
+        expect(changeCount).toBe(4);
+        expect(message).toContain("(4)");
+        expect(message).toContain("(3)");
+        expect(message).toContain("CHANGE_FILE_THRESHOLD");
+        expect(mockUpdatePipeline.processChanges).not.toHaveBeenCalled();
+      });
+
+      it("should fall back to default extensions when the repository has none recorded", async () => {
+        seedRepository({ ...testRepo, includeExtensions: [] });
+
+        const error = await runWithChanges([
+          { path: "a.ts", status: "added" },
+          { path: "b.py", status: "added" },
+          { path: "c.md", status: "added" },
+          { path: "d.go", status: "added" },
+          { path: "logo.png", status: "added" },
+        ]);
+
+        expect(error).toBeInstanceOf(ChangeThresholdExceededError);
+        expect((error as ChangeThresholdExceededError).changeCount).toBe(4);
+      });
     });
 
     it("should handle renamed files in comparison", async () => {
