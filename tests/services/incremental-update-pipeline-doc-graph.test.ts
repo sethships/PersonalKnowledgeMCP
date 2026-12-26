@@ -401,20 +401,23 @@ describe("IncrementalUpdatePipeline - doc-graph wiring (#580 review M2)", () => 
   });
 
   it("does not call ingestDocumentGraph for deleted markdown (handled by deleteFileData only)", async () => {
-    // No need to create the file — the pipeline never reads disk for
-    // deletes. The deletion path uses processGraphUpdate("delete", ...) for
-    // every file regardless of type, including .md.
+    // No need to create the file: the pipeline never reads disk for deletes.
     const changes: FileChange[] = [{ path: "removed.md", status: "deleted" }];
 
     await pipeline.processChanges(changes, options());
 
     const docCalls = graph.calls.filter((c) => c.kind === "ingestDocumentGraph");
     expect(docCalls).toHaveLength(0);
-    // The delete should still hit deleteFileData via processGraphUpdate.
-    // EntityExtractor.isSupported(".md") returns false, so processGraphUpdate
-    // will skip — that's fine; deletion of doc nodes is left to the
-    // implicit lifecycle: the next ingest of the same path MERGE-overwrites
-    // any orphan, and `deleteFileData` is invoked for modified/renamed
-    // doc files (covered above).
+    expect(graph.calls).toEqual([{ kind: "deleteFileData", path: "removed.md" }]);
+  });
+
+  it("deletes :Document data when a markdown is renamed out of the indexable set (#605)", async () => {
+    const changes: FileChange[] = [
+      { path: "notes.bak", previousPath: "notes.md", status: "renamed" },
+    ];
+
+    await pipeline.processChanges(changes, options());
+
+    expect(graph.calls).toEqual([{ kind: "deleteFileData", path: "notes.md" }]);
   });
 });

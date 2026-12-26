@@ -249,6 +249,42 @@ describe("LocalFolderUpdateCoordinator", () => {
     expect(persisted.generatedAt).toBe(seedManifest.generatedAt);
   });
 
+  // Modified, deleted, upserted, error count
+  it.each([
+    ["the run failed", "failed", 0, 0, 0, 1, false],
+    ["no chunks were stored", "updated", 2, 0, 0, 1, false],
+    ["the update succeeded", "updated", 1, 0, 1, 0, true],
+    ["only deletions succeeded", "updated", 0, 2, 0, 1, true],
+  ] as const)(
+    "advances lastIncrementalUpdateAt only when the index advanced: %s (#605)",
+    async (_case, status, filesModified, filesDeleted, chunksUpserted, errors, advances) => {
+      await writeFile(join(testDir, "a.ts"), "v1");
+      const previous = "2025-01-01T00:00:00.000Z";
+      const metadata = makeMetadataService({
+        ...makeRepo("stamp", testDir),
+        lastIncrementalUpdateAt: previous,
+      });
+      const pipeline = {
+        processChanges: mock(async () => ({
+          ...emptyUpdateResult(),
+          stats: { ...emptyUpdateResult().stats, filesModified, filesDeleted, chunksUpserted },
+          errors: Array.from({ length: errors }, () => ({ path: "a.ts", error: "boom" })),
+        })),
+      } as unknown as IncrementalUpdatePipeline;
+      const coord = new LocalFolderUpdateCoordinator(
+        metadata,
+        pipeline,
+        new LocalFolderChangeDetector(store),
+        store
+      );
+
+      const result = await coord.updateRepository("stamp");
+
+      expect(result.status).toBe(status);
+      expect(metadata.current?.lastIncrementalUpdateAt !== previous).toBe(advances);
+    }
+  );
+
   it("preserves prior fingerprint for files the pipeline reported errors on (partial success)", async () => {
     // Three files modified on disk; pipeline succeeds on two (count=2) and errors
     // on one. With errors < processed, historyStatus is "partial" → manifest IS

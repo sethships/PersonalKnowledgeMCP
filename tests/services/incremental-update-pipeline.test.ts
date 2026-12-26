@@ -1193,6 +1193,44 @@ describe("IncrementalUpdatePipeline", () => {
       expect(mockGraphService.ingestFile).toHaveBeenCalledTimes(1);
     });
 
+    it.each([
+      ["a skipped extension", "src/old.bak"],
+      ["an excluded folder", "dist/old.ts"],
+    ])("should delete the old path when a file is renamed to %s (#605)", async (_case, path) => {
+      const changes: FileChange[] = [{ path, status: "renamed", previousPath: "src/old.ts" }];
+
+      const result = await pipelineWithGraph.processChanges(changes, {
+        ...baseOptions,
+        localPath: testDir,
+      });
+
+      expect(result.errors).toHaveLength(0);
+      expect(result.stats.filesDeleted).toBe(1);
+      expect(result.filterStats.filteredChanges).toBe(1);
+      expect(result.filterStats.skippedChanges).toBe(0);
+      expect(mockStorageClient.deleteDocumentsByFilePrefix).toHaveBeenCalledWith(
+        "test_collection",
+        "test-repo",
+        "src/old.ts"
+      );
+      expect(mockGraphService.deleteFileData).toHaveBeenCalledWith("test-repo", "src/old.ts");
+      expect(mockGraphService.ingestFile).not.toHaveBeenCalled();
+    });
+
+    it("should ingest the new path when a file is renamed into the indexable set (#605)", async () => {
+      await mkdir(join(testDir, "src"), { recursive: true });
+      await writeFile(join(testDir, "src/new.ts"), "export const n = 1;");
+
+      const result = await pipelineWithGraph.processChanges(
+        [{ path: "src/new.ts", status: "renamed", previousPath: "src/new.bak" }],
+        { ...baseOptions, localPath: testDir }
+      );
+
+      expect(result.stats.filesModified).toBe(1);
+      expect(result.stats.chunksUpserted).toBe(1);
+      expect(mockGraphService.ingestFile).toHaveBeenCalledTimes(1);
+    });
+
     it("should skip non-TypeScript files for graph processing", async () => {
       // Create markdown file (not supported for entity extraction)
       const testFile = "docs/README.md";
