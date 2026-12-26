@@ -46,6 +46,12 @@ const DEFAULT_CONFIG: Required<Omit<GitHubClientConfig, "token">> & { token?: st
 };
 
 /**
+ * Most files the compare endpoint returns for one comparison, across all pages.
+ * See https://docs.github.com/en/rest/commits/commits#compare-two-commits
+ */
+const MAX_COMPARE_FILES = 300;
+
+/**
  * GitHub API response types (internal)
  */
 interface GitHubCommitResponse {
@@ -219,9 +225,9 @@ export class GitHubClientImpl implements GitHubClient {
   /**
    * Compare two commits and get the list of changed files
    *
-   * Note: GitHub API limits file comparison results to 300 files per page.
-   * For comparisons exceeding this limit, results will be truncated.
-   * Consider using the diff endpoint for very large comparisons.
+   * Note: the compare endpoint returns at most 300 files for the entire
+   * comparison, on its first page only, so pagination cannot fetch the rest.
+   * `filesTruncated` is set when that cap is reached.
    */
   async compareCommits(
     owner: string,
@@ -268,6 +274,7 @@ export class GitHubClientImpl implements GitHubClient {
         headSha,
         totalCommits: response.total_commits,
         files,
+        ...(files.length >= MAX_COMPARE_FILES && { filesTruncated: true }),
       };
 
       logger.info(

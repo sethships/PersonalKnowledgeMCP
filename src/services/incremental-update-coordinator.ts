@@ -317,6 +317,7 @@ export class IncrementalUpdateCoordinator {
 
       let headCommit: CommitInfo;
       let comparison: CommitComparison;
+      let clonePulled = false;
 
       if (isGitHub && parsedUrl) {
         const { owner, repo: repoName } = parsedUrl;
@@ -414,6 +415,27 @@ export class IncrementalUpdateCoordinator {
           }
           throw error;
         }
+
+        if (comparison.filesTruncated) {
+          // The API list is incomplete. Pull now, so the clone has both commits,
+          // and read the complete list from it (Step 7 is then already done).
+          await this.updateLocalClone(repo.localPath, repo.branch, repo.url!);
+          clonePulled = true;
+          const files = await this.listChangedFilesFromClone(
+            repo.localPath,
+            repo.lastIndexedCommitSha,
+            headCommit.sha
+          );
+          logger.info(
+            {
+              repository: repositoryName,
+              filesFromApi: comparison.files.length,
+              filesChanged: files.length,
+            },
+            "GitHub API change list was truncated - using the local git diff"
+          );
+          comparison = { ...comparison, files, filesTruncated: false };
+        }
       } else {
         // Non-GitHub host or local path — use local git operations for change detection
         const localResult = await this.buildLocalGitComparison(
@@ -495,8 +517,11 @@ export class IncrementalUpdateCoordinator {
       }
 
       // Step 7: Update local clone (git pull).
-      // Skipped for local-path repos — the directory is managed by the user, not cloned.
-      if (!isLocalPath(repo.url!)) {
+      // Skipped for local-path repos (the directory is managed by the user, not cloned)
+      // and when a truncated API comparison already required the pull.
+      if (clonePulled) {
+        logger.debug({ repository: repositoryName }, "Local clone already updated");
+      } else if (!isLocalPath(repo.url!)) {
         await this.updateLocalClone(repo.localPath, repo.branch, repo.url!);
         logger.info(
           { repository: repositoryName, localPath: repo.localPath },
@@ -949,6 +974,66 @@ export class IncrementalUpdateCoordinator {
       }
     }
 
+    const files = this.parseNameStatus(diffOutput);
+
+    // Count commits between base and head (best-effort)
+    let totalCommits = 1;
+    try {
+      const logBetween = await git.log({ from: lastIndexedCommitSha, to: headSha });
+      totalCommits = logBetween.total;
+    } catch {
+      // ignore
+    }
+
+    const comparison: CommitComparison = {
+      baseSha: lastIndexedCommitSha,
+      headSha,
+      totalCommits,
+      files,
+    };
+
+    return { headCommit, comparison };
+  }
+
+  /**
+   * List every file that differs between two commits, using the local clone.
+   *
+   * Replaces a truncated GitHub comparison. Unlike `buildLocalGitComparison` it
+   * has no fallback: an incomplete list would advance the indexed commit past
+   * changes that were never processed, so any failure refuses the update.
+   *
+   * @throws {GitPullError} If the clone cannot produce the diff
+   */
+  private async listChangedFilesFromClone(
+    localPath: string,
+    baseSha: string,
+    headSha: string
+  ): Promise<FileChange[]> {
+    try {
+      // quotePath=false keeps non-ASCII paths readable instead of quoted and escaped
+      const diffOutput = await this.createGit(localPath).raw([
+        "-c",
+        "core.quotePath=false",
+        "diff",
+        "--name-status",
+        "--find-renames",
+        baseSha,
+        headSha,
+      ]);
+      return this.parseNameStatus(diffOutput);
+    } catch (error) {
+      const message = error instanceof Error ? error.message.trim() : String(error);
+      throw new GitPullError(
+        localPath,
+        `GitHub returned a truncated change list and the local clone could not provide the ` +
+          `complete one (${message}). Retry, or run a full re-index with ` +
+          `'pk-mcp update <repo> --force'`
+      );
+    }
+  }
+
+  /** Parse `git diff --name-status` output into file changes. */
+  private parseNameStatus(diffOutput: string): FileChange[] {
     const files: FileChange[] = [];
     for (const line of diffOutput.split("\n")) {
       const trimmed = line.trim();
@@ -974,24 +1059,7 @@ export class IncrementalUpdateCoordinator {
         files.push({ path: parts[1], status: status as "added" | "modified" | "deleted" });
       }
     }
-
-    // Count commits between base and head (best-effort)
-    let totalCommits = 1;
-    try {
-      const logBetween = await git.log({ from: lastIndexedCommitSha, to: headSha });
-      totalCommits = logBetween.total;
-    } catch {
-      // ignore
-    }
-
-    const comparison: CommitComparison = {
-      baseSha: lastIndexedCommitSha,
-      headSha,
-      totalCommits,
-      files,
-    };
-
-    return { headCommit, comparison };
+    return files;
   }
 
   /**
