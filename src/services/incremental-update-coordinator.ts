@@ -26,7 +26,7 @@ import type {
   RepositoryInfo,
   UpdateHistoryEntry,
 } from "../repositories/types.js";
-import type { IncrementalUpdatePipeline } from "./incremental-update-pipeline.js";
+import { IncrementalUpdatePipeline } from "./incremental-update-pipeline.js";
 import { addHistoryEntry } from "../repositories/metadata-store.js";
 import { GitHubNotFoundError } from "./github-client-errors.js";
 import { isStaleUpdateLock, formatElapsedTime } from "./interrupted-update-detector.js";
@@ -77,17 +77,17 @@ import {
  *   if (error instanceof ForcePushDetectedError) {
  *     console.log("Force push detected - trigger full re-index");
  *   } else if (error instanceof ChangeThresholdExceededError) {
- *     console.log("Too many changes - trigger full re-index");
+ *     console.log("Too many changes - raise the limit or trigger full re-index");
  *   }
  * }
  * ```
  */
 export class IncrementalUpdateCoordinator {
   /**
-   * Maximum number of changed files before triggering full re-index.
+   * Maximum number of changed files an incremental update accepts.
    *
-   * When more than this many files change, full re-indexing is more
-   * efficient than incremental updates.
+   * Counts only files the pipeline would process. Above this limit the update
+   * is refused, because full re-indexing is typically more efficient.
    *
    * @default 500
    */
@@ -204,7 +204,7 @@ export class IncrementalUpdateCoordinator {
    * 3. Compares with last indexed commit
    * 4. Short-circuits if no changes
    * 5. Detects force push (base commit not found)
-   * 6. Checks change threshold (>500 files)
+   * 6. Checks change threshold (files the pipeline would process, default limit 500)
    * 7. Updates local clone (git pull)
    * 8. Processes changes via pipeline
    * 9. Updates metadata with new commit SHA
@@ -215,7 +215,8 @@ export class IncrementalUpdateCoordinator {
    * @throws {RepositoryNotFoundError} If repository not in metadata store
    * @throws {MissingCommitShaError} If no lastIndexedCommitSha recorded
    * @throws {ForcePushDetectedError} If base commit no longer exists (force push)
-   * @throws {ChangeThresholdExceededError} If changes exceed 500 files
+   * @throws {ChangeThresholdExceededError} If the files the pipeline would process exceed the
+   *   configured limit (default 500)
    * @throws {GitPullError} If local clone update fails
    * @throws {Error} For GitHub API errors, network issues, etc.
    *
@@ -469,19 +470,26 @@ export class IncrementalUpdateCoordinator {
         );
       }
 
-      // Step 6: Check change threshold (>500 files triggers full re-index)
-      if (comparison.files.length > this.changeFileThreshold) {
+      // Step 6: Check change threshold. Count only files the pipeline would process,
+      // so skipped files (images, lockfiles, excluded paths) cannot refuse an update.
+      const processableCount = IncrementalUpdatePipeline.selectProcessableChanges(
+        comparison.files,
+        repo.includeExtensions,
+        repo.excludePatterns
+      ).length;
+      if (processableCount > this.changeFileThreshold) {
         logger.warn(
           {
             repository: repositoryName,
-            filesChanged: comparison.files.length,
+            filesChanged: processableCount,
+            totalFilesInDiff: comparison.files.length,
             threshold: this.changeFileThreshold,
           },
           "Change count exceeds threshold"
         );
         throw new ChangeThresholdExceededError(
           repositoryName,
-          comparison.files.length,
+          processableCount,
           this.changeFileThreshold
         );
       }

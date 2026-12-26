@@ -257,9 +257,10 @@ pk-mcp update my-api --verbose
 
 **Output**: Summary showing commit range, files changed (added/modified/deleted), chunks upserted/deleted, and duration.
 
-**Automatic Full Re-index**:
-- Force push detected (base commit no longer exists)
-- More than 500 files changed
+**Refused Updates** (the command stops and suggests next steps):
+- Force push detected (base commit no longer exists): use `--force`
+- More than 500 changed files to process: use `--force`, or raise the limit for one run with
+  `CHANGE_FILE_THRESHOLD=1000 pk-mcp update my-api`. Files that are not indexed do not count.
 
 ---
 

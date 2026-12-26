@@ -258,7 +258,7 @@ bun run cli status | grep -i <partial-name>
 ### Slow Updates
 
 - Large PRs (>100 files) take longer
-- Very large PRs (>500 files) trigger full re-index
+- Very large PRs (more than 500 indexable files) are refused and typically need a full re-index
 - Check ChromaDB performance: `docker stats`
 
 ### Index Drift

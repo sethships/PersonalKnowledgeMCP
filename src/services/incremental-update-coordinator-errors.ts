@@ -80,8 +80,10 @@ export class ForcePushDetectedError extends CoordinatorError {
 /**
  * Error thrown when file changes exceed the threshold for incremental updates.
  *
- * When more than 500 files are changed, it's more efficient to perform a
- * full re-index rather than processing each change incrementally.
+ * `changeCount` covers only files the update would process (indexable and not
+ * excluded, deletions included). Above the limit (default 500) a full re-index
+ * is typically more efficient. The limit can be raised for a single CLI run
+ * with the CHANGE_FILE_THRESHOLD environment variable.
  *
  * @example
  * ```typescript
@@ -100,7 +102,9 @@ export class ChangeThresholdExceededError extends CoordinatorError {
   ) {
     super(
       `Change count (${changeCount}) exceeds threshold (${threshold}) for repository '${repositoryName}'. ` +
-        `Full re-index required.`,
+        `Only files the update would process are counted. ` +
+        `Full re-index required, or raise the limit for a single run by setting the environment ` +
+        `variable CHANGE_FILE_THRESHOLD=${changeCount} on one 'pk-mcp update' command.`,
       false
     );
     this.name = "ChangeThresholdExceededError";

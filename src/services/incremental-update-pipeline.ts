@@ -253,7 +253,7 @@ export class IncrementalUpdatePipeline {
       };
     }
 
-    // Create ignorer instance once for all files in this batch
+    // Ignorer for the eligibility statistics below
     const ig = ignore().add(options.excludePatterns);
 
     // Warn if falling back to default extensions (indicates stale metadata)
@@ -270,8 +270,10 @@ export class IncrementalUpdatePipeline {
     }
 
     // Filter changes by extension and exclusion patterns
-    const filteredChanges = changes.filter((change) =>
-      this.shouldProcessFile(change.path, options.includeExtensions, ig)
+    const filteredChanges = IncrementalUpdatePipeline.selectProcessableChanges(
+      changes,
+      options.includeExtensions,
+      options.excludePatterns
     );
 
     // Calculate filter statistics for observability
@@ -581,6 +583,29 @@ export class IncrementalUpdatePipeline {
   }
 
   /**
+   * Select the changes that `processChanges` would process.
+   *
+   * Every status is matched on `change.path`: a deletion of an indexable file is
+   * selected, and a rename is selected (as one change) by its new path only.
+   * Static so the coordinator can apply the same filter to its change limit.
+   *
+   * @param changes - Raw list of file changes
+   * @param includeExtensions - Extensions to include (empty array falls back to defaults)
+   * @param excludePatterns - Exclusion patterns (gitignore syntax)
+   * @returns The subset of changes that would be processed, in order
+   */
+  static selectProcessableChanges(
+    changes: FileChange[],
+    includeExtensions: string[],
+    excludePatterns: string[]
+  ): FileChange[] {
+    const ig = ignore().add(excludePatterns);
+    return changes.filter((change) =>
+      IncrementalUpdatePipeline.shouldProcessFile(change.path, includeExtensions, ig)
+    );
+  }
+
+  /**
    * Check if a file should be processed based on extension and exclusion patterns.
    *
    * When includeExtensions is empty (common for repositories indexed before
@@ -592,7 +617,7 @@ export class IncrementalUpdatePipeline {
    * @param ig - Pre-configured ignore instance for exclusion pattern matching
    * @returns True if file should be processed
    */
-  private shouldProcessFile(
+  private static shouldProcessFile(
     filePath: string,
     includeExtensions: string[],
     ig: ReturnType<typeof ignore>

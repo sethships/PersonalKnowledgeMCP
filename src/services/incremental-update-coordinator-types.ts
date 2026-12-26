@@ -15,16 +15,17 @@ import type { CompletenessCheckResult } from "./index-completeness-types.js";
  * @example
  * ```typescript
  * const config: CoordinatorConfig = {
- *   changeFileThreshold: 1000 // Trigger re-index at 1000 files instead of 500
+ *   changeFileThreshold: 1000 // Accept up to 1000 changed files instead of 500
  * };
  * ```
  */
 export interface CoordinatorConfig {
   /**
-   * Maximum number of changed files before triggering full re-index.
+   * Maximum number of changed files an incremental update accepts.
    *
-   * When file changes exceed this threshold, a full re-index is more
-   * efficient than incremental updates.
+   * Counts only files the pipeline would process (indexable and not excluded,
+   * deletions included). Above this limit the update is refused with
+   * `ChangeThresholdExceededError`. The CLI sets it from CHANGE_FILE_THRESHOLD.
    *
    * @default 500
    */
