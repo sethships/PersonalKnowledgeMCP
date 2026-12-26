@@ -1,0 +1,214 @@
+# Automatic Index Updates
+
+`pk-mcp auto-update` keeps indexes current without manual steps. It checks every registered
+repository on a fixed period and runs the normal incremental update for those with new commits. It
+does not matter who or what merged the change.
+
+## Quick Start
+
+1. Set the period in `.env`:
+
+   ```bash
+   AUTO_UPDATE_INTERVAL_MINUTES=15
+   ```
+
+2. Start the checker from the project directory, and leave it running:
+
+   ```bash
+   pk-mcp auto-update
+   ```
+
+3. See the result of the last check at any time:
+
+   ```bash
+   pk-mcp status
+   ```
+
+To keep it running across logins and reboots, see [Keeping It Running](#keeping-it-running).
+
+## The Period Setting
+
+| Value of `AUTO_UPDATE_INTERVAL_MINUTES` | Effect |
+|-----------------------------------------|--------|
+| unset, empty or `0` | Disabled. The command says so and exits with code 0. |
+| `1` to `35791` | Checks at start and then once per period, in whole minutes. |
+| anything else | Rejected with an error message and exit code 1. |
+
+The value is read at start. Restart the command after changing it, or after changing a token.
+
+## What a Check Does
+
+For each repository, one after another:
+
+1. Read the tip of the tracked branch with one `git ls-remote`. Nothing is downloaded.
+2. If the tip is the indexed commit, stop. No update starts and nothing is embedded.
+3. Otherwise run the same incremental update as `pk-mcp update <repository>`.
+
+The checker never uses `--force`, repair or reset. If an update is refused (for example after a force
+push, or because too many files changed), the reason is recorded, and it is tried again at the next
+check. Follow the reason shown by `pk-mcp status` to resolve it.
+
+Only one checker runs per data directory. A second one stops with an error. The operating system
+releases the lock when the process ends, including after a crash. Run the checker on the host that
+owns the data directory: the lock typically does not work across network shares, or between a
+container and its host.
+
+### Outcomes
+
+| Outcome | Meaning |
+|---------|---------|
+| `updated` | New commits were indexed. |
+| `current` | Nothing new. `pk-mcp status` does not list these repositories. |
+| `remote_ahead` | A local checkout is indexed, but its remote has commits the checkout lacks. |
+| `skipped` | Not checked. The reason is shown. |
+| `failed` | The check or the update failed. The reason is shown, and the other repositories still run. |
+
+Repositories are skipped when:
+
+- **An update is in progress.** The checker does not take over a running or interrupted update. If no
+  update is running, clear the flag with `pk-mcp reset-update <repository>`.
+- **The status is not `ready`.** Fix the cause, then re-index.
+- **The source is `local-folder`.** Folders have no commits to compare. Use the file watcher or
+  `pk-mcp update` for them.
+- **A local checkout is on another branch** than the indexed one.
+
+`pk-mcp status` also shows the most recent error and warns when no check has finished for two
+periods. `pk-mcp status --json` has the same data under `autoUpdate`. The record is stored as
+`auto-update-status.json` in the data directory.
+
+## Local Checkouts (`local-git`)
+
+A repository registered by path (`pk-mcp index <path>`) is your own working checkout. The checker only
+reads it. It does not fetch, pull, switch branches or change files.
+
+- New commits in the checkout, on the indexed branch, are indexed at the next check.
+- Commits that exist only on the remote are **not** indexed. The repository is reported as
+  `remote_ahead` until you pull.
+
+If the index should follow the remote branch instead, register the repository by URL. The tool then
+keeps its own clone under `CLONE_PATH` and your checkout is not involved. This is a manual step and
+runs a full index:
+
+```bash
+# 1. Index the remote under a new name
+pk-mcp index https://github.com/user/my-app.git --name my-app-remote
+
+# 2. Check that searches return what you expect
+pk-mcp search "some known function" --repo my-app-remote
+
+# 3. Remove the old registration. Do not add --delete-files.
+pk-mcp remove my-app
+```
+
+Private repositories need `GITHUB_PAT` (or `GIT_PAT` for other hosts) in `.env`.
+
+## Keeping It Running
+
+The command exits when it cannot reach ChromaDB at start, so each setup below starts it again. Replace
+`/path/to/PersonalKnowledgeMCP` with your installation. It must be the working directory, because `.env`
+and the default data paths are relative to it. Run `bun run build` first.
+
+Stop the checker with Ctrl+C or SIGTERM: a running update then finishes before the process exits. A
+hard kill during an update leaves that repository marked as in progress, and it is skipped until you
+run `pk-mcp reset-update <repository>`.
+
+### Windows (Task Scheduler)
+
+Run in PowerShell:
+
+```powershell
+$action = New-ScheduledTaskAction -Execute "$env:USERPROFILE\.bun\bin\bun.exe" `
+  -Argument "dist/cli.js auto-update" -WorkingDirectory "C:\path\to\PersonalKnowledgeMCP"
+$trigger = New-ScheduledTaskTrigger -Once -At (Get-Date) `
+  -RepetitionInterval (New-TimeSpan -Minutes 10)
+$settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew `
+  -ExecutionTimeLimit ([TimeSpan]::Zero) -StartWhenAvailable `
+  -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+Register-ScheduledTask -TaskName "pk-mcp auto-update" `
+  -Action $action -Trigger $trigger -Settings $settings
+```
+
+The 10 minute repetition only restarts the command when it is not running. It is not the check period.
+The task runs while you are logged in and shows a console window. To hide the window, select "Run
+whether user is logged on or not" in the task's properties. Ending the task from Task Scheduler is a
+hard kill.
+
+### Linux (systemd user unit)
+
+Create `~/.config/systemd/user/pk-mcp-auto-update.service`:
+
+```ini
+[Unit]
+Description=Personal Knowledge MCP automatic index updates
+
+[Service]
+WorkingDirectory=/path/to/PersonalKnowledgeMCP
+ExecStart=%h/.bun/bin/bun dist/cli.js auto-update
+Restart=on-failure
+RestartSec=60
+# Signal only the main process and give a running update time to finish
+KillMode=mixed
+TimeoutStopSec=15min
+
+[Install]
+WantedBy=default.target
+```
+
+Then enable it. `enable-linger` keeps it running while you are logged out.
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now pk-mcp-auto-update
+loginctl enable-linger "$USER"
+journalctl --user -u pk-mcp-auto-update   # output
+```
+
+### macOS (launchd)
+
+Create `~/Library/LaunchAgents/pk-mcp.auto-update.plist`:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>pk-mcp.auto-update</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/you/.bun/bin/bun</string>
+    <string>dist/cli.js</string>
+    <string>auto-update</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>/path/to/PersonalKnowledgeMCP</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <!-- Restart after errors, not after a normal exit (disabled or stopped) -->
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>ThrottleInterval</key>
+  <integer>60</integer>
+  <!-- Seconds a running update gets to finish on stop -->
+  <key>ExitTimeOut</key>
+  <integer>900</integer>
+  <key>StandardOutPath</key>
+  <string>/tmp/pk-mcp-auto-update.log</string>
+  <key>StandardErrorPath</key>
+  <string>/tmp/pk-mcp-auto-update.log</string>
+</dict>
+</plist>
+```
+
+```bash
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/pk-mcp.auto-update.plist
+```
+
+## Related Documentation
+
+- [CLI Commands Reference](cli-commands-reference.md)
+- [Configuration Reference](configuration-reference.md)
+- [Troubleshooting Guide](troubleshooting.md)

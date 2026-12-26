@@ -38,6 +38,7 @@ Personal Knowledge MCP provides a comprehensive AI-first knowledge management se
 | `remove <name>` | Complete | Remove repository from index |
 | `update <repo>` | Complete | Incremental repository update |
 | `update-all` | Complete | Update all repositories |
+| `auto-update` | Complete | Check for new commits on a period and update |
 | `history <repo>` | Complete | View update history |
 | `reset-update <repo>` | Complete | Reset stuck update state |
 | `health` | Complete | Check service health |

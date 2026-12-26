@@ -8,7 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- Nothing yet
+- `pk-mcp auto-update` checks repositories for new commits every `AUTO_UPDATE_INTERVAL_MINUTES` and
+  updates them; `pk-mcp status` shows the last check (#607)
+
+### Fixed
+- CLI updates pull with the current `GITHUB_PAT` / `GIT_PAT` instead of the token stored in the clone (#607)
 
 ## [1.0.0] - 2026-01-18 (V1.0 Release: Phases 1-5 Complete)
 

@@ -382,6 +382,14 @@ docker compose --profile default up -d     # Single instance (backwards compatib
 | `UPDATE_HISTORY_LIMIT` | No | `20` | Maximum update history entries per repository |
 | `UPDATE_STALE_LOCK_MS` | No | `3600000` | Lease for the `updateInProgress` lock. A lock older than this is treated as abandoned (hard kill, hung run) and reclaimed by the next update. Non-numeric or non-positive values fall back to the default. Raise it if legitimate updates on a large repository run longer than one hour. |
 
+### Automatic Updates
+
+| Variable | Required | Default | Description |
+|----------|----------|---------|-------------|
+| `AUTO_UPDATE_INTERVAL_MINUTES` | No | `0` | Period in whole minutes (up to `35791`) at which `pk-mcp auto-update` checks all repositories for new commits and updates them. `0` disables it. Invalid values are rejected. |
+
+The setting has no effect unless the command is running. See [Automatic Index Updates](automatic-updates.md).
+
 ---
 
 ## Enterprise Features
@@ -455,6 +463,7 @@ causes "Authentication failed". No re-clone is required.
 - [Graph Tools Guide](graph-tools.md) - FalkorDB and knowledge graph usage
 - [FalkorDB Setup Guide](graph-database-setup.md) - FalkorDB installation and configuration
 - [CLI Commands Reference](cli-commands-reference.md) - Complete CLI documentation
+- [Automatic Index Updates](automatic-updates.md) - Periodic updates and per-OS setup
 - [Troubleshooting Guide](troubleshooting.md) - Common issues and solutions
 - [Claude Code Setup Guide](claude-code-setup.md) - MCP integration
 
