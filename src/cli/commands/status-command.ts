@@ -12,11 +12,13 @@ import {
   createRepositoryTable,
   formatRepositoriesJson,
   createMetricsTable,
+  formatAutoUpdateStatus,
   type RepositoryDisplayInfo,
 } from "../output/formatters.js";
 import { parseGitUrl } from "../../utils/git-url-parser.js";
 import type { RepositoryInfo } from "../../repositories/types.js";
 import { calculateAggregateMetrics } from "../../services/metrics-calculator.js";
+import { readAutoUpdateStatus } from "../../services/auto-update-service.js";
 
 /**
  * Status command options
@@ -44,6 +46,8 @@ export async function statusCommand(
 ): Promise<void> {
   // Fetch all repositories
   const repositories = await deps.repositoryService.listRepositories();
+
+  const autoUpdate = await readAutoUpdateStatus(deps.dataPath);
 
   // If --check option is provided, query GitHub for updates
   let displayRepos: RepositoryDisplayInfo[] = repositories;
@@ -97,19 +101,24 @@ export async function statusCommand(
                 errorRate: metrics.last7DaysTrend.errorRate,
               },
             },
+            ...(autoUpdate && { autoUpdate }),
           },
           null,
           2
         )
       );
     } else {
-      console.log(formatRepositoriesJson(displayRepos));
+      console.log(formatRepositoriesJson(displayRepos, autoUpdate));
     }
     return;
   }
 
   // Output as table (default)
   console.log(createRepositoryTable(displayRepos));
+
+  if (autoUpdate) {
+    console.log(formatAutoUpdateStatus(autoUpdate));
+  }
 
   // If --metrics option is provided, display aggregate metrics
   if (options.metrics) {

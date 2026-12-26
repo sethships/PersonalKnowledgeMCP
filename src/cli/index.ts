@@ -9,6 +9,7 @@
  * - remove: Remove a repository from index
  * - update: Update a repository with latest changes
  * - update-all: Update all repositories
+ * - auto-update: Check for new commits on a period and update
  * - reset-update: Reset stuck update state
  * - migrate-extensions: Backfill empty includeExtensions metadata
  * - health: Health check
@@ -32,6 +33,7 @@ import { removeCommand } from "./commands/remove-command.js";
 import { healthCommand } from "./commands/health-command.js";
 import { updateRepositoryCommand } from "./commands/update-repository-command.js";
 import { updateAllCommand } from "./commands/update-all-command.js";
+import { autoUpdateCommand } from "./commands/auto-update-command.js";
 import { historyCommand } from "./commands/history-command.js";
 import { resetUpdateCommand } from "./commands/reset-update-command.js";
 import {
@@ -251,6 +253,20 @@ program
       const validatedOptions = UpdateAllCommandOptionsSchema.parse(options);
       const deps = await initializeDependencies();
       await updateAllCommand(validatedOptions, deps);
+    } catch (error) {
+      handleCommandError(error);
+    }
+  });
+
+// Auto-update command
+program
+  .command("auto-update")
+  .description(
+    "Check all repositories for new commits every AUTO_UPDATE_INTERVAL_MINUTES and update them (runs until stopped)"
+  )
+  .action(async () => {
+    try {
+      await autoUpdateCommand(() => initializeDependencies({ exitOnSignal: false }));
     } catch (error) {
       handleCommandError(error);
     }

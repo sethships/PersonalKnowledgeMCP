@@ -1,0 +1,404 @@
+/**
+ * Automatic index updates on a fixed period (issue #607).
+ *
+ * A thin scheduler around the normal incremental update. Once per period, for
+ * each repository, it compares the indexed commit with the tracked branch and
+ * calls the injected update function only when they differ. It contains no
+ * update logic of its own and never uses force, repair or reset paths.
+ *
+ * @module services/auto-update-service
+ */
+
+import { Database } from "bun:sqlite";
+import { mkdirSync } from "node:fs";
+import { rename, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import type { Logger } from "pino";
+import simpleGit, { type SimpleGit } from "simple-git";
+import { getComponentLogger } from "../logging/index.js";
+import type { RepositoryInfo, RepositoryMetadataService } from "../repositories/types.js";
+import { buildAuthenticatedGitUrl, type GitAuthUrlOptions } from "../utils/git-auth-url.js";
+import { isLocalPath } from "../utils/path-utils.js";
+import { ConcurrentUpdateError } from "./incremental-update-coordinator-errors.js";
+import type { CoordinatorResult } from "./incremental-update-coordinator-types.js";
+
+/** Environment variable holding the check period in minutes. */
+export const AUTO_UPDATE_INTERVAL_ENV = "AUTO_UPDATE_INTERVAL_MINUTES";
+
+/** Longest period a timer can hold: setTimeout fires at once above 2^31-1 ms. */
+const MAX_INTERVAL_MINUTES = 35791;
+
+/** A git call that prints nothing for this long is killed, so a dead remote cannot stall the loop. */
+const GIT_TIMEOUT_MS = 60_000;
+
+const STATUS_FILE = "auto-update-status.json";
+const LOCK_FILE = "auto-update.lock";
+
+/**
+ * Outcome of the last check of one repository.
+ *
+ * - `updated`: new commits were found and indexed
+ * - `current`: nothing new
+ * - `remote_ahead`: the checkout is indexed, but its remote has commits it lacks
+ * - `skipped`: not checked, see `detail`
+ * - `failed`: the check or the update failed, see `detail`
+ */
+export type AutoUpdateOutcome = "updated" | "current" | "remote_ahead" | "skipped" | "failed";
+
+/** Result of the last check of one repository. */
+export interface AutoUpdateRepositoryStatus {
+  outcome: AutoUpdateOutcome;
+  /** ISO 8601 time of the check. */
+  checkedAt: string;
+  /** Reason or extra information, credentials removed. */
+  detail?: string;
+}
+
+/** Status record written to the data directory after every check. */
+export interface AutoUpdateStatus {
+  intervalMinutes: number;
+  /** ISO 8601 time the last check finished. */
+  lastCheckAt: string;
+  repositories: Record<string, AutoUpdateRepositoryStatus>;
+  /** Most recent failure. Kept after later successes; `at` tells how old it is. */
+  lastError?: { at: string; repository?: string; message: string };
+}
+
+/** Dependencies of {@link AutoUpdateService}. */
+export interface AutoUpdateServiceOptions {
+  repositoryService: Pick<RepositoryMetadataService, "listRepositories" | "getRepository">;
+  /** Runs the normal incremental update for one repository. */
+  update: (repositoryName: string) => Promise<CoordinatorResult>;
+  dataPath: string;
+  intervalMinutes: number;
+  credentials?: GitAuthUrlOptions;
+  /** Called with the new status after every check. */
+  onCheck?: (status: AutoUpdateStatus) => void;
+  /** Clock, injectable for tests. */
+  now?: () => number;
+  /** Timer, injectable for tests. Rejects or resolves when the signal aborts. */
+  sleep?: (ms: number, signal: AbortSignal) => Promise<unknown>;
+}
+
+type CheckResult = Pick<AutoUpdateRepositoryStatus, "outcome" | "detail">;
+
+/**
+ * Parse the check period.
+ *
+ * @param raw - Value of `AUTO_UPDATE_INTERVAL_MINUTES`
+ * @returns Period in minutes; 0 means disabled (also when unset or empty)
+ * @throws {Error} If the value is not a whole number in the supported range
+ */
+export function parseAutoUpdateInterval(raw: string | undefined): number {
+  const value = raw?.trim() ?? "";
+  if (value === "") return 0;
+  const minutes = /^\d+$/.test(value) ? Number(value) : NaN;
+  if (!(minutes <= MAX_INTERVAL_MINUTES)) {
+    throw new Error(
+      `Invalid value for ${AUTO_UPDATE_INTERVAL_ENV}: expected a whole number of minutes ` +
+        `from 0 (disabled) to ${MAX_INTERVAL_MINUTES}, got '${value}'`
+    );
+  }
+  return minutes;
+}
+
+/**
+ * Take the single-checker lock of a data directory.
+ *
+ * The lock is an exclusive SQLite transaction on an empty file. The operating
+ * system drops it when the process ends for any reason, so a crash or a reboot
+ * leaves no stale lock and no process id has to be guessed at.
+ *
+ * ponytail: relies on OS file locks, which do not reach across a VM boundary or
+ * every network share. If the checker ever runs on two hosts against one shared
+ * directory, it needs a lease in a shared store instead.
+ *
+ * @param dataPath - Data directory to lock
+ * @returns Function that releases the lock
+ * @throws {Error} If another checker holds the lock
+ */
+export function acquireAutoUpdateLock(dataPath: string): () => void {
+  mkdirSync(dataPath, { recursive: true });
+  const db = new Database(join(dataPath, LOCK_FILE), { create: true });
+  try {
+    db.run("BEGIN EXCLUSIVE");
+  } catch (error) {
+    db.close();
+    if ((error as { code?: string }).code === "SQLITE_BUSY") {
+      throw new Error(
+        `Another automatic update process is already running for data directory '${dataPath}'`
+      );
+    }
+    throw error;
+  }
+  return () => db.close();
+}
+
+/**
+ * Read the status record.
+ *
+ * @param dataPath - Data directory
+ * @returns The record, or null if no check has completed yet or the file is unreadable
+ */
+export async function readAutoUpdateStatus(dataPath: string): Promise<AutoUpdateStatus | null> {
+  try {
+    return (await Bun.file(join(dataPath, STATUS_FILE)).json()) as AutoUpdateStatus;
+  } catch {
+    return null;
+  }
+}
+
+/** Error text without credentials: git and HTTP errors can quote an authenticated URL. */
+function errorText(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  return message.trim().replace(/:\/\/[^@/\s]+@/g, "://");
+}
+
+/** Git client that never prompts, never opens a login window and never hangs. */
+function backgroundGit(path?: string): SimpleGit {
+  return simpleGit({
+    ...(path !== undefined && { baseDir: path }),
+    timeout: { block: GIT_TIMEOUT_MS },
+  }).env({
+    ...process.env,
+    GIT_TERMINAL_PROMPT: "0",
+    GCM_INTERACTIVE: "never",
+    GIT_NO_LAZY_FETCH: "1",
+  });
+}
+
+/** Tip of a branch on a remote (URL or remote name). One `git ls-remote`, nothing is fetched. */
+async function remoteTip(git: SimpleGit, remote: string, branch: string): Promise<string> {
+  const ref = `refs/heads/${branch}`;
+  const output = await git.listRemote([remote, ref]);
+  const line = output.split("\n").find((l) => l.trim().endsWith(`\t${ref}`));
+  const sha = line?.split("\t")[0]?.trim();
+  if (!sha) {
+    throw new Error(`Branch '${branch}' was not found on the remote`);
+  }
+  return sha;
+}
+
+/**
+ * Compare a checkout with its remote without fetching.
+ *
+ * @returns What the operator should know, or undefined if the checkout lacks nothing
+ */
+async function describeMissingRemoteCommits(
+  git: SimpleGit,
+  branch: string,
+  head: string
+): Promise<string | undefined> {
+  if (!(await git.getRemotes()).some((remote) => remote.name === "origin")) return undefined;
+  const tip = await remoteTip(git, "origin", branch);
+  if (tip === head) return undefined;
+  try {
+    // Zero when the remote tip is already part of the checkout (unpushed local commits)
+    if ((await git.raw(["rev-list", "--count", `${head}..${tip}`])).trim() === "0") {
+      return undefined;
+    }
+  } catch {
+    // The checkout has never seen this commit, so it is missing
+  }
+  return (
+    `origin/${branch} is at ${tip.substring(0, 7)}, which this checkout does not contain. ` +
+    `Pull the checkout to get it indexed`
+  );
+}
+
+/** Checks every repository once per period and updates those that moved. */
+export class AutoUpdateService {
+  private readonly now: () => number;
+  private readonly sleep: (ms: number, signal: AbortSignal) => Promise<unknown>;
+  private readonly logger: Logger = getComponentLogger("services:auto-update");
+
+  constructor(private readonly options: AutoUpdateServiceOptions) {
+    this.now = options.now ?? Date.now;
+    this.sleep = options.sleep ?? ((ms, signal) => delay(ms, undefined, { signal }));
+  }
+
+  /**
+   * Check immediately and then once per period until the signal aborts.
+   *
+   * An abort during a check lets the repository being updated finish, so its
+   * `updateInProgress` flag is not left behind. A check that outlasts the period
+   * is followed by the next one directly; checks do not overlap.
+   *
+   * @param signal - Stops the loop
+   */
+  async run(signal: AbortSignal): Promise<void> {
+    while (!signal.aborted) {
+      const startedAt = this.now();
+      await this.checkAll(signal);
+      const remaining = startedAt + this.options.intervalMinutes * 60_000 - this.now();
+      try {
+        await this.sleep(Math.max(0, remaining), signal);
+      } catch (error) {
+        if (!signal.aborted) throw error;
+      }
+    }
+  }
+
+  /**
+   * Check every repository once, one after another, and write the status record.
+   *
+   * Does not throw: failures are recorded and the remaining repositories still run.
+   *
+   * @param signal - When aborted, repositories not yet reached keep their previous status
+   * @returns The new status
+   */
+  async checkAll(signal?: AbortSignal): Promise<AutoUpdateStatus> {
+    const previous = await readAutoUpdateStatus(this.options.dataPath);
+    let repositories = previous?.repositories ?? {};
+    let lastError = previous?.lastError;
+
+    try {
+      const names = (await this.options.repositoryService.listRepositories()).map((r) => r.name);
+      // Starting from the registered names drops the status of removed repositories
+      repositories = Object.fromEntries(
+        Object.entries(repositories).filter(([name]) => names.includes(name))
+      );
+      for (const name of names) {
+        if (signal?.aborted) break;
+        const result = await this.checkRepository(name);
+        const checkedAt = this.timestamp();
+        repositories[name] = { ...result, checkedAt };
+        if (result.outcome === "failed") {
+          lastError = {
+            at: checkedAt,
+            repository: name,
+            message: result.detail ?? "Unknown error",
+          };
+          this.logger.error({ repository: name, detail: result.detail }, "Automatic update failed");
+        }
+      }
+    } catch (error) {
+      lastError = { at: this.timestamp(), message: errorText(error) };
+      this.logger.error({ error: lastError.message }, "Automatic update check failed");
+    }
+
+    const status: AutoUpdateStatus = {
+      intervalMinutes: this.options.intervalMinutes,
+      lastCheckAt: this.timestamp(),
+      repositories,
+      ...(lastError && { lastError }),
+    };
+    await this.writeStatus(status);
+    this.options.onCheck?.(status);
+    return status;
+  }
+
+  private timestamp(): string {
+    return new Date(this.now()).toISOString();
+  }
+
+  private async checkRepository(name: string): Promise<CheckResult> {
+    try {
+      // Read again: earlier repositories in this check may have taken a while
+      const repo = await this.options.repositoryService.getRepository(name);
+      if (!repo) {
+        return { outcome: "skipped", detail: "No longer registered" };
+      }
+      if (repo.updateInProgress) {
+        return {
+          outcome: "skipped",
+          detail:
+            `Update in progress since ${repo.updateStartedAt ?? "an unknown time"}. If no update ` +
+            `is running, it was interrupted: run 'pk-mcp reset-update ${name}'`,
+        };
+      }
+      if (repo.status !== "ready") {
+        return {
+          outcome: "skipped",
+          detail: `Status is '${repo.status}'${repo.errorMessage ? `: ${errorText(repo.errorMessage)}` : ""}`,
+        };
+      }
+      if (repo.source === "local-folder" || !repo.url) {
+        return { outcome: "skipped", detail: "Folder without git history: nothing to compare" };
+      }
+      // The path test also covers entries written before `source` existed
+      return repo.source === "local-git" || isLocalPath(repo.url)
+        ? await this.checkCheckout(repo)
+        : await this.checkRemote(repo, repo.url);
+    } catch (error) {
+      if (error instanceof ConcurrentUpdateError) {
+        return { outcome: "skipped", detail: `Update in progress since ${error.updateStartedAt}` };
+      }
+      return { outcome: "failed", detail: errorText(error) };
+    }
+  }
+
+  /** Repository cloned by this tool: compare with the remote branch. */
+  private async checkRemote(repo: RepositoryInfo, url: string): Promise<CheckResult> {
+    const tip = await remoteTip(
+      backgroundGit(),
+      buildAuthenticatedGitUrl(url, this.options.credentials ?? {}),
+      repo.branch
+    );
+    return this.updateTo(repo, tip);
+  }
+
+  /**
+   * Checkout owned by the user: index its HEAD and report what the remote has on
+   * top. Only reads; it never fetches, pulls or switches branches.
+   */
+  private async checkCheckout(repo: RepositoryInfo): Promise<CheckResult> {
+    const git = backgroundGit(repo.localPath);
+    const branch = (await git.revparse(["--abbrev-ref", "HEAD"])).trim();
+    if (branch !== repo.branch) {
+      return {
+        outcome: "skipped",
+        detail: `The checkout is on '${branch}', the index tracks '${repo.branch}'`,
+      };
+    }
+    const head = (await git.revparse(["HEAD"])).trim();
+    const result = await this.updateTo(repo, head);
+    if (result.outcome === "failed") return result;
+
+    try {
+      const missing = await describeMissingRemoteCommits(git, branch, head);
+      if (!missing) return result;
+      const detail = result.detail ? `${missing}; ${result.detail}` : missing;
+      return { outcome: "remote_ahead", detail };
+    } catch (error) {
+      return { ...result, detail: `Could not compare with the remote: ${errorText(error)}` };
+    }
+  }
+
+  /** Run the normal incremental update if the index is not at `commit` yet. */
+  private async updateTo(repo: RepositoryInfo, commit: string): Promise<CheckResult> {
+    if (repo.lastIndexedCommitSha === commit) return { outcome: "current" };
+
+    const result = await this.options.update(repo.name);
+    const firstError = result.errors[0];
+    const errors = firstError
+      ? `${result.errors.length} file error(s), first: ${firstError.path}: ${errorText(firstError.error)}`
+      : undefined;
+
+    if (result.status === "updated") {
+      return { outcome: "updated", ...(errors && { detail: errors }) };
+    }
+    // The coordinator only logs a failed fetch and then compares with the old
+    // commit, so "no changes" counts as success only if it saw the new commit.
+    if (result.status === "no_changes" && result.commitSha === commit) {
+      return { outcome: "current" };
+    }
+    return {
+      outcome: "failed",
+      detail:
+        `Branch is at ${commit.substring(0, 7)}, but the update ended with status ` +
+        `'${result.status}'${errors ? ` (${errors})` : ""}`,
+    };
+  }
+
+  private async writeStatus(status: AutoUpdateStatus): Promise<void> {
+    const path = join(this.options.dataPath, STATUS_FILE);
+    try {
+      await writeFile(`${path}.tmp`, JSON.stringify(status, null, 2));
+      await rename(`${path}.tmp`, path);
+    } catch (error) {
+      this.logger.error({ error: errorText(error) }, "Could not write the automatic update status");
+    }
+  }
+}

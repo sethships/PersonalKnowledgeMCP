@@ -84,6 +84,12 @@ function parseNonNegativeIntEnv(key: string, defaultValue: number): number {
 export interface DependencyOptions {
   /** Optional provider override from CLI flag */
   provider?: string;
+  /**
+   * Disconnect the graph adapter and exit on SIGINT/SIGTERM (default: true).
+   * Long-running commands that finish their work before exiting set this to
+   * false and disconnect the adapter themselves.
+   */
+  exitOnSignal?: boolean;
 }
 
 /**
@@ -109,6 +115,8 @@ export interface CliDependencies {
   folderStore: WatchedFolderStoreService;
   /** File scanner for directory traversal (used by documents index command) */
   fileScanner: FileScanner;
+  /** Data directory holding repositories.json and other state files */
+  dataPath: string;
   logger: Logger;
 }
 
@@ -424,8 +432,10 @@ export async function initializeDependencies(
           process.kill(process.pid, signal);
         });
       };
-      process.once("SIGINT", () => signalHandler("SIGINT"));
-      process.once("SIGTERM", () => signalHandler("SIGTERM"));
+      if (options?.exitOnSignal !== false) {
+        process.once("SIGINT", () => signalHandler("SIGINT"));
+        process.once("SIGTERM", () => signalHandler("SIGTERM"));
+      }
     }
 
     // Step 9 (now): Initialize ingestion service with document AND graph
@@ -481,6 +491,10 @@ export async function initializeDependencies(
         changeFileThreshold,
         updateHistoryLimit,
         completenessChecker,
+        // Same as the MCP server: pull with the current token, not the one
+        // stored in the clone when it was created
+        githubPat: Bun.env["GITHUB_PAT"],
+        gitPat: Bun.env["GIT_PAT"],
       }
     );
     logger.debug(
@@ -514,6 +528,7 @@ export async function initializeDependencies(
       graphIngestionService,
       folderStore,
       fileScanner,
+      dataPath: config.data.path,
       logger,
     };
   } catch (error) {
