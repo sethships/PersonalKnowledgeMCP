@@ -692,7 +692,12 @@ export class IncrementalUpdateCoordinator {
         // Only advance SHA when files were actually processed AND their chunks
         // were stored (or no eligible files existed)
         lastIndexedCommitSha: blockShaAdvancement ? repo.lastIndexedCommitSha : headCommit.sha,
-        lastIncrementalUpdateAt: new Date().toISOString(),
+        // Reported as "last indexed", so it advances only when the index did.
+        // The time of an unsuccessful attempt is kept in updateHistory.
+        lastIncrementalUpdateAt:
+          blockShaAdvancement || historyStatus === "failed"
+            ? repo.lastIncrementalUpdateAt
+            : new Date().toISOString(),
         incrementalUpdateCount: (repo.incrementalUpdateCount || 0) + 1,
         // Update file and chunk counts based on pipeline results
         fileCount:

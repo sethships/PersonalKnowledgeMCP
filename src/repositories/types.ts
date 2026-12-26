@@ -263,8 +263,9 @@ export interface RepositoryInfo {
    * ISO 8601 timestamp of the last incremental update
    *
    * Records when the most recent incremental (not full) indexing
-   * operation completed. Null/undefined for repositories that have
-   * only had full indexes.
+   * operation brought the index forward. Runs that failed or stored nothing
+   * do not change it; see `updateHistory` for those. Null/undefined for
+   * repositories without a successful incremental update since the last full index.
    *
    * @example "2024-12-14T10:30:00.000Z"
    */

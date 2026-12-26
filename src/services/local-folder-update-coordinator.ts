@@ -381,10 +381,22 @@ export class LocalFolderUpdateCoordinator {
         this.updateHistoryLimit
       );
 
+      // Content changed, but errors kept every chunk from being stored. This can
+      // still be "partial", because one failed batch is a single error.
+      const nothingStored =
+        pipelineResult.stats.filesAdded + pipelineResult.stats.filesModified > 0 &&
+        pipelineResult.stats.chunksUpserted === 0 &&
+        pipelineResult.errors.length > 0;
+
       const updatedMetadata: RepositoryInfo = {
         ...repo,
         updateHistory: updatedHistory,
-        lastIncrementalUpdateAt: new Date().toISOString(),
+        // Reported as "last indexed", so it advances only when the index did.
+        // The time of an unsuccessful attempt is kept in updateHistory.
+        lastIncrementalUpdateAt:
+          historyStatus === "failed" || nothingStored
+            ? repo.lastIncrementalUpdateAt
+            : new Date().toISOString(),
         incrementalUpdateCount: (repo.incrementalUpdateCount || 0) + 1,
         fileCount:
           repo.fileCount + pipelineResult.stats.filesAdded - pipelineResult.stats.filesDeleted,
