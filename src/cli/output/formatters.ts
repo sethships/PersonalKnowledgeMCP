@@ -396,8 +396,7 @@ export function formatAutoUpdateStatus(status: AutoUpdateStatus, now: number = D
   }
   for (const [name, { outcome, detail }] of Object.entries(status.repositories)) {
     if (outcome === "current" && !detail) continue;
-    const color =
-      outcome === "failed" ? chalk.red : outcome === "remote_ahead" ? chalk.yellow : chalk.gray;
+    const color = outcome === "failed" ? chalk.red : chalk.gray;
     lines.push(`  ${name}: ${color(outcome)}${detail ? ` - ${detail}` : ""}`);
   }
   if (status.lastError) {

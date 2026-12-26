@@ -40,11 +40,10 @@ const LOCK_FILE = "auto-update.lock";
  *
  * - `updated`: new commits were found and indexed
  * - `current`: nothing new
- * - `remote_ahead`: the checkout is indexed, but its remote has commits it lacks
  * - `skipped`: not checked, see `detail`
  * - `failed`: the check or the update failed, see `detail`
  */
-export type AutoUpdateOutcome = "updated" | "current" | "remote_ahead" | "skipped" | "failed";
+export type AutoUpdateOutcome = "updated" | "current" | "skipped" | "failed";
 
 /** Result of the last check of one repository. */
 export interface AutoUpdateRepositoryStatus {
@@ -164,7 +163,6 @@ function backgroundGit(path?: string): SimpleGit {
     ...process.env,
     GIT_TERMINAL_PROMPT: "0",
     GCM_INTERACTIVE: "never",
-    GIT_NO_LAZY_FETCH: "1",
   });
 }
 
@@ -178,33 +176,6 @@ async function remoteTip(git: SimpleGit, remote: string, branch: string): Promis
     throw new Error(`Branch '${branch}' was not found on the remote`);
   }
   return sha;
-}
-
-/**
- * Compare a checkout with its remote without fetching.
- *
- * @returns What the operator should know, or undefined if the checkout lacks nothing
- */
-async function describeMissingRemoteCommits(
-  git: SimpleGit,
-  branch: string,
-  head: string
-): Promise<string | undefined> {
-  if (!(await git.getRemotes()).some((remote) => remote.name === "origin")) return undefined;
-  const tip = await remoteTip(git, "origin", branch);
-  if (tip === head) return undefined;
-  try {
-    // Zero when the remote tip is already part of the checkout (unpushed local commits)
-    if ((await git.raw(["rev-list", "--count", `${head}..${tip}`])).trim() === "0") {
-      return undefined;
-    }
-  } catch {
-    // The checkout has never seen this commit, so it is missing
-  }
-  return (
-    `origin/${branch} is at ${tip.substring(0, 7)}, which this checkout does not contain. ` +
-    `Pull the checkout to get it indexed`
-  );
 }
 
 /** Checks every repository once per period and updates those that moved. */
@@ -340,30 +311,12 @@ export class AutoUpdateService {
   }
 
   /**
-   * Checkout owned by the user: index its HEAD and report what the remote has on
-   * top. Only reads; it never fetches, pulls or switches branches.
+   * Checkout owned by the user: index whatever its HEAD is. The comparison is
+   * local and read-only; the remote is not contacted.
    */
   private async checkCheckout(repo: RepositoryInfo): Promise<CheckResult> {
-    const git = backgroundGit(repo.localPath);
-    const branch = (await git.revparse(["--abbrev-ref", "HEAD"])).trim();
-    if (branch !== repo.branch) {
-      return {
-        outcome: "skipped",
-        detail: `The checkout is on '${branch}', the index tracks '${repo.branch}'`,
-      };
-    }
-    const head = (await git.revparse(["HEAD"])).trim();
-    const result = await this.updateTo(repo, head);
-    if (result.outcome === "failed") return result;
-
-    try {
-      const missing = await describeMissingRemoteCommits(git, branch, head);
-      if (!missing) return result;
-      const detail = result.detail ? `${missing}; ${result.detail}` : missing;
-      return { outcome: "remote_ahead", detail };
-    } catch (error) {
-      return { ...result, detail: `Could not compare with the remote: ${errorText(error)}` };
-    }
+    const head = await backgroundGit(repo.localPath).revparse(["HEAD"]);
+    return this.updateTo(repo, head.trim());
   }
 
   /** Run the normal incremental update if the index is not at `commit` yet. */

@@ -40,8 +40,10 @@ The value is read at start. Restart the command after changing it, or after chan
 
 For each repository, one after another:
 
-1. Read the tip of the tracked branch with one `git ls-remote`. Nothing is downloaded.
-2. If the tip is the indexed commit, stop. No update starts and nothing is embedded.
+1. Read the current commit. For a repository registered by URL, this is the tip of the tracked branch on
+   the remote, read with one `git ls-remote`. For a [local checkout](#local-checkouts-local-git), it is
+   the checkout's `HEAD`. Nothing is downloaded.
+2. If that commit is already indexed, stop. No update starts and nothing is embedded.
 3. Otherwise run the same incremental update as `pk-mcp update <repository>`.
 
 The checker never uses `--force`, repair or reset. If an update is refused (for example after a force
@@ -59,7 +61,6 @@ container and its host.
 |---------|---------|
 | `updated` | New commits were indexed. |
 | `current` | Nothing new. `pk-mcp status` does not list these repositories. |
-| `remote_ahead` | A local checkout is indexed, but its remote has commits the checkout lacks. |
 | `skipped` | Not checked. The reason is shown. |
 | `failed` | The check or the update failed. The reason is shown, and the other repositories still run. |
 
@@ -70,7 +71,6 @@ Repositories are skipped when:
 - **The status is not `ready`.** Fix the cause, then re-index.
 - **The source is `local-folder`.** Folders have no commits to compare. Use the file watcher or
   `pk-mcp update` for them.
-- **A local checkout is on another branch** than the indexed one.
 
 `pk-mcp status` also shows the most recent error and warns when no check has finished for two
 periods. `pk-mcp status --json` has the same data under `autoUpdate`. The record is stored as
@@ -78,15 +78,17 @@ periods. `pk-mcp status --json` has the same data under `autoUpdate`. The record
 
 ## Local Checkouts (`local-git`)
 
-A repository registered by path (`pk-mcp index <path>`) is your own working checkout. The checker only
-reads it. It does not fetch, pull, switch branches or change files.
+A repository registered by path (`pk-mcp index <path>`) is your own working checkout. The index follows
+whatever is checked out: when `HEAD` differs from the indexed commit, the next check updates the index.
+This is a local, read-only comparison. The checker does not contact the remote, fetch, pull, switch
+branches or change files.
 
-- New commits in the checkout, on the indexed branch, are indexed at the next check.
-- Commits that exist only on the remote are **not** indexed. The repository is reported as
-  `remote_ahead` until you pull.
+- Commits that exist only on the remote are **not** indexed or reported. They are picked up after you
+  pull.
+- If you switch the checkout to another branch, the index follows it to that branch.
 
-If the index should follow the remote branch instead, register the repository by URL. The tool then
-keeps its own clone under `CLONE_PATH` and your checkout is not involved. This is a manual step and
+If the index should follow the remote branch instead, you can register the repository by URL. The tool
+then keeps its own clone under `CLONE_PATH` and your checkout is not involved. This is a manual step and
 runs a full index:
 
 ```bash

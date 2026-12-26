@@ -347,63 +347,53 @@ describe("automatic index updates", () => {
       ].join("\n");
     }
 
-    it("reports a remote that is ahead and leaves the checkout alone", async () => {
-      const repo = await register("app", "local-git");
-      const pushed = await pushCommit("app", "second.ts");
-      const before = checkoutState(repo.localPath);
-
-      const status = await service().checkAll();
-
-      expect(status.repositories["app"]?.outcome).toBe("remote_ahead");
-      expect(status.repositories["app"]?.detail).toContain(pushed.substring(0, 7));
-      expect(checkoutState(repo.localPath)).toBe(before);
-      expect(await indexedCommit("app")).toBe(repo.lastIndexedCommitSha);
-      expect(processChanges).not.toHaveBeenCalled();
-
-      // Fetched but not merged is still missing from the checkout
-      git(repo.localPath, "fetch");
-      expect((await service().checkAll()).repositories["app"]?.outcome).toBe("remote_ahead");
-    });
-
-    it("indexes commits made in the checkout", async () => {
+    it("updates when HEAD moved and leaves the checkout alone", async () => {
       const repo = await register("app", "local-git");
       const local = await commit(repo.localPath, "local.ts");
       const before = checkoutState(repo.localPath);
 
       const status = await service().checkAll();
 
-      expect(status.repositories["app"]).toMatchObject({ outcome: "updated" });
-      expect(status.repositories["app"]?.detail).toBeUndefined();
+      expect(status.repositories["app"]?.outcome).toBe("updated");
       expect(await indexedCommit("app")).toBe(local);
+      expect(processChanges).toHaveBeenCalledTimes(1);
       expect(checkoutState(repo.localPath)).toBe(before);
     });
 
-    it("does not index another branch", async () => {
+    it("does not update when HEAD is unchanged, and does not contact the remote", async () => {
       const repo = await register("app", "local-git");
-      git(repo.localPath, "switch", "-c", "feature");
-      await commit(repo.localPath, "wip.ts");
-      const status = await service().checkAll();
-      expect(status.repositories["app"]?.outcome).toBe("skipped");
-      expect(status.repositories["app"]?.detail).toContain("'feature'");
-      expect(await indexedCommit("app")).toBe(repo.lastIndexedCommitSha);
-    });
-
-    it("works without a remote, with an unreachable one, and reports failed updates", async () => {
-      const repo = await register("app", "local-git");
+      await pushCommit("app", "second.ts");
       git(repo.localPath, "remote", "set-url", "origin", join(root, "missing.git"));
-      let result = (await service().checkAll()).repositories["app"];
-      expect(result?.outcome).toBe("current");
-      expect(result?.detail).toContain("Could not compare with the remote");
+      const before = checkoutState(repo.localPath);
 
-      git(repo.localPath, "remote", "remove", "origin");
-      result = (await service().checkAll()).repositories["app"];
+      const result = (await service().checkAll()).repositories["app"];
+
       expect(result?.outcome).toBe("current");
       expect(result?.detail).toBeUndefined();
+      expect(await indexedCommit("app")).toBe(repo.lastIndexedCommitSha);
+      expect(processChanges).not.toHaveBeenCalled();
+      expect(checkoutState(repo.localPath)).toBe(before);
+    });
 
+    it("skips a moved checkout while an update is in progress", async () => {
+      const repo = await register("app", "local-git");
       await commit(repo.localPath, "local.ts");
-      const update = (): Promise<never> => Promise.reject(new Error("store down"));
-      result = (await service({ update }).checkAll()).repositories["app"];
-      expect(result).toMatchObject({ outcome: "failed", detail: "store down" });
+      const busy = { ...repo, updateInProgress: true, updateStartedAt: new Date().toISOString() };
+      await store.updateRepository(busy);
+
+      const status = await service().checkAll();
+
+      expect(status.repositories["app"]?.outcome).toBe("skipped");
+      expect(await store.getRepository("app")).toEqual(busy);
+      expect(processChanges).not.toHaveBeenCalled();
+    });
+
+    it("follows the checkout to another branch", async () => {
+      const repo = await register("app", "local-git");
+      git(repo.localPath, "switch", "-c", "feature");
+      const head = await commit(repo.localPath, "feature.ts");
+      await service().checkAll();
+      expect(await indexedCommit("app")).toBe(head);
     });
   });
 
@@ -553,12 +543,12 @@ describe("automatic index updates", () => {
       await statusCommand({}, deps);
       expect(output.join("\n")).not.toContain("Automatic Updates");
 
-      await pushCommit("app", "second.ts");
+      await commit(join(root, "app-clone"), "second.ts");
       const status = await service().checkAll();
       output.length = 0;
       await statusCommand({}, deps);
       expect(output.join("\n")).toContain("every 5 min");
-      expect(output.join("\n")).toContain("remote_ahead");
+      expect(output.join("\n")).toContain("app: updated");
 
       for (const metrics of [false, true]) {
         output.length = 0;
