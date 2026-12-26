@@ -7,6 +7,7 @@
 
 import type { Tool, CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import type { RepositoryMetadataService, RepositoryInfo } from "../../repositories/types.js";
+import { getLastIndexedTimestamp } from "../../repositories/types.js";
 import { mapToMCPError } from "../errors.js";
 import { getComponentLogger } from "../../logging/index.js";
 import type { ToolHandler } from "../types.js";
@@ -43,7 +44,7 @@ interface IndexedRepositoryResponse {
   file_count: number;
   /** Total number of chunks created */
   chunk_count: number;
-  /** ISO 8601 timestamp of last indexing */
+  /** ISO 8601 timestamp of the last full index or incremental update, whichever is later */
   last_indexed: string;
   /** Current repository status */
   status: "ready" | "indexing" | "error";
@@ -121,7 +122,7 @@ function formatListRepositoriesResponse(
     collection_name: repo.collectionName,
     file_count: repo.fileCount,
     chunk_count: repo.chunkCount,
-    last_indexed: repo.lastIndexedAt,
+    last_indexed: getLastIndexedTimestamp(repo),
     status: repo.status,
     index_duration_ms: repo.indexDurationMs,
     ...(repo.errorMessage && { error_message: repo.errorMessage }),
@@ -161,7 +162,8 @@ export const listIndexedRepositoriesToolDefinition: Tool = {
   description:
     "Lists all repositories currently indexed in the knowledge base. " +
     "Returns repository names, URLs, indexing status (ready/indexing/error), " +
-    "file and chunk counts, last indexed timestamps, and summary statistics. " +
+    "file and chunk counts, last indexed timestamps (full index or incremental update, " +
+    "whichever is later), and summary statistics. " +
     "Use this to discover what repositories are available for semantic search.",
   inputSchema: {
     type: "object",

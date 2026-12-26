@@ -720,6 +720,27 @@ export interface RepositoryMetadataService {
 }
 
 /**
+ * Get the time a repository's index was last brought up to date
+ *
+ * Returns the later of the last full index and the last incremental update,
+ * compared as dates. A missing or unparsable incremental timestamp is ignored.
+ *
+ * @param repo - Repository metadata
+ * @returns The later timestamp, exactly as stored
+ */
+export function getLastIndexedTimestamp(
+  repo: Pick<RepositoryInfo, "lastIndexedAt" | "lastIncrementalUpdateAt">
+): string {
+  const { lastIndexedAt, lastIncrementalUpdateAt } = repo;
+  if (!lastIncrementalUpdateAt || Number.isNaN(Date.parse(lastIncrementalUpdateAt))) {
+    return lastIndexedAt;
+  }
+  return Date.parse(lastIndexedAt) >= Date.parse(lastIncrementalUpdateAt)
+    ? lastIndexedAt
+    : lastIncrementalUpdateAt;
+}
+
+/**
  * Internal file format for repository metadata storage
  *
  * This interface defines the structure of the JSON file

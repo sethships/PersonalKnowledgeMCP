@@ -220,7 +220,7 @@ None required.
 | `repositories[].collection_name` | string | ChromaDB collection name |
 | `repositories[].file_count` | number | Number of files indexed |
 | `repositories[].chunk_count` | number | Total chunks created |
-| `repositories[].last_indexed` | string | ISO 8601 timestamp |
+| `repositories[].last_indexed` | string | ISO 8601 timestamp of the last full index or incremental update, whichever is later |
 | `repositories[].status` | string | `"ready"`, `"indexing"`, or `"error"` |
 | `repositories[].index_duration_ms` | number | Last indexing duration |
 | `repositories[].error_message` | string | Error details (if status is "error") |
