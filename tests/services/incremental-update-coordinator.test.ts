@@ -1552,6 +1552,36 @@ describe("IncrementalUpdateCoordinator", () => {
   });
 
   describe("SHA advancement guard", () => {
+    it("should count files once when a held-back update is retried (#605)", async () => {
+      const run = (chunksUpserted: number, errors: UpdateResult["errors"]): UpdateResult => ({
+        stats: {
+          filesAdded: 5,
+          filesModified: 0,
+          filesDeleted: 2,
+          chunksUpserted,
+          chunksDeleted: 0,
+          durationMs: 1,
+        },
+        errors,
+        filterStats: {
+          totalChanges: 7,
+          eligibleChanges: 7,
+          filteredChanges: 7,
+          skippedChanges: 0,
+        },
+      });
+
+      mockUpdatePipeline.processChanges = mock(async () =>
+        run(0, [{ path: "(embedding batch 1/1)", error: "connection reset" }])
+      );
+      expect((await coordinator.updateRepository("test-repo")).status).toBe("incomplete");
+      expect(repoState?.fileCount).toBe(testRepo.fileCount);
+
+      mockUpdatePipeline.processChanges = mock(async () => run(5, []));
+      expect((await coordinator.updateRepository("test-repo")).status).toBe("updated");
+      expect(repoState?.fileCount).toBe(testRepo.fileCount + 5 - 2);
+    });
+
     it("should NOT advance SHA when eligible files were filtered out", async () => {
       // Pipeline returns 0 processed, 0 errors, but filterStats shows eligible > 0
       mockUpdatePipeline.processChanges = mock(async () => ({

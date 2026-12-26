@@ -84,6 +84,28 @@ function makeMetadataService(initial: RepositoryInfo | null): MockMetadataServic
   return svc;
 }
 
+/** Real pipeline over in-memory stubs, in which one embedding call fails. */
+function makeFlakyPipeline(failingCall: number): IncrementalUpdatePipeline {
+  let calls = 0;
+  return new IncrementalUpdatePipeline(
+    new FileChunker(),
+    {
+      providerId: "test",
+      modelId: "test",
+      dimensions: 1,
+      generateEmbeddings: async (texts: string[]) => {
+        if (++calls === failingCall) throw new Error("connection reset");
+        return texts.map(() => [0.1]);
+      },
+    } as unknown as EmbeddingProvider,
+    {
+      deleteDocumentsByFilePrefix: async () => 1,
+      upsertDocuments: async () => {},
+    } as unknown as ChromaStorageClient,
+    pino({ level: "silent" })
+  );
+}
+
 describe("LocalFolderUpdateCoordinator", () => {
   let testDir: string;
   let dataDir: string;
@@ -380,27 +402,9 @@ describe("LocalFolderUpdateCoordinator", () => {
       await write("a.ts", "changed");
       await write("b.ts", "changed");
 
-      let calls = 0;
-      const pipeline = new IncrementalUpdatePipeline(
-        new FileChunker(),
-        {
-          providerId: "test",
-          modelId: "test",
-          dimensions: 1,
-          generateEmbeddings: async (texts: string[]) => {
-            if (++calls === failingCall) throw new Error("connection reset");
-            return texts.map(() => [0.1]);
-          },
-        } as unknown as EmbeddingProvider,
-        {
-          deleteDocumentsByFilePrefix: async () => 1,
-          upsertDocuments: async () => {},
-        } as unknown as ChromaStorageClient,
-        pino({ level: "silent" })
-      );
       const coord = new LocalFolderUpdateCoordinator(
         makeMetadataService(repo),
-        pipeline,
+        makeFlakyPipeline(failingCall),
         detector,
         store
       );
@@ -415,6 +419,53 @@ describe("LocalFolderUpdateCoordinator", () => {
       expect(second.errors).toHaveLength(0);
       expect(second.stats.filesModified).toBe(expectedRetries.length);
       expect(await pendingFiles()).toEqual([]);
+    }
+  );
+
+  // New files, and the status of the run in which their only batch fails
+  it.each([
+    ["failed", ["new1.ts"]],
+    ["updated", ["new1.ts", "new2.ts", "new3.ts"]],
+  ] as const)(
+    "counts each file once when a %s run is retried (#605)",
+    async (firstStatus, newFiles) => {
+      await writeFile(join(testDir, "keep.ts"), "export const keep = 1;");
+      await writeFile(join(testDir, "gone.ts"), "export const gone = 1;");
+      const repo = {
+        ...makeRepo("fileCount", testDir),
+        fileCount: 2,
+        excludePatterns: ["skipped/**"],
+      };
+      const detector = new LocalFolderChangeDetector(store);
+      const seed = await detector.detect(repo);
+      await store.saveManifest(
+        repo.name,
+        detector.buildNextManifest(repo.name, seed.nextManifestFiles)
+      );
+      for (const name of newFiles) {
+        await writeFile(join(testDir, name), "export const added = 1;");
+      }
+      // Never indexed, so it must not be counted
+      await mkdir(join(testDir, "skipped"));
+      await writeFile(join(testDir, "skipped", "x.ts"), "export const x = 1;");
+
+      const metadata = makeMetadataService(repo);
+      const coord = new LocalFolderUpdateCoordinator(
+        metadata,
+        makeFlakyPipeline(1),
+        detector,
+        store
+      );
+
+      const first = await coord.updateRepository(repo.name);
+      expect(first.status).toBe(firstStatus);
+      expect(metadata.current?.fileCount).toBe(2);
+
+      await rm(join(testDir, "gone.ts"));
+      const second = await coord.updateRepository(repo.name);
+      expect(second.errors).toHaveLength(0);
+      // keep.ts and the new files; gone.ts was deleted
+      expect(metadata.current?.fileCount).toBe(1 + newFiles.length);
     }
   );
 

@@ -1,5 +1,6 @@
 /**
- * Integration test: the MCP server honors CHANGE_FILE_THRESHOLD (#605)
+ * Integration test: the MCP server honors CHANGE_FILE_THRESHOLD and
+ * UPDATE_HISTORY_LIMIT (#605)
  *
  * Starts the real server entry point as a child process and calls
  * `trigger_incremental_update` over stdio. No external services are used: every
@@ -8,23 +9,28 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach } from "bun:test";
-import { mkdtemp, mkdir, rm, unlink, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import simpleGit from "simple-git";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import type { RepositoryInfo } from "../../../src/repositories/types.js";
+import type {
+  RepositoryInfo,
+  RepositoryMetadataFile,
+  UpdateHistoryEntry,
+} from "../../../src/repositories/types.js";
 
 const SERVER_ENTRY = resolve(import.meta.dir, "../../../src/index.ts");
 
-describe("MCP server CHANGE_FILE_THRESHOLD (#605)", () => {
+describe("MCP server update settings (#605)", () => {
   let workDir: string;
   let stub: ReturnType<typeof Bun.serve>;
   let client: Client | undefined;
 
   beforeEach(async () => {
-    // Answers the ChromaDB heartbeat. The update under test is refused before any storage call.
+    // Answers the ChromaDB heartbeat. No update under test reaches a storage call: it is
+    // refused, or its only change is excluded from the index.
     stub = Bun.serve({
       port: 0,
       hostname: "127.0.0.1",
@@ -81,8 +87,8 @@ describe("MCP server CHANGE_FILE_THRESHOLD (#605)", () => {
     await rm(workDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   });
 
-  /** Start the server with the given limit and connect a client to it. */
-  async function connect(changeFileThreshold: string): Promise<Client> {
+  /** Start the server with the given settings and connect a client to it. */
+  async function connect(settings: Record<string, string>): Promise<Client> {
     const port = String(stub.port);
     const connected = new Client({ name: "threshold-test", version: "1.0.0" });
     await connected.connect(
@@ -93,7 +99,7 @@ describe("MCP server CHANGE_FILE_THRESHOLD (#605)", () => {
         stderr: "ignore",
         // Not inherited from this process: the transport adds only a small safe set
         env: {
-          CHANGE_FILE_THRESHOLD: changeFileThreshold,
+          ...settings,
           DEFAULT_INSTANCE: "private",
           INSTANCE_PRIVATE_CHROMADB_HOST: "127.0.0.1",
           INSTANCE_PRIVATE_CHROMADB_PORT: port,
@@ -113,7 +119,7 @@ describe("MCP server CHANGE_FILE_THRESHOLD (#605)", () => {
   }
 
   it("should refuse an update above the configured limit", async () => {
-    const server = await connect("1");
+    const server = await connect({ CHANGE_FILE_THRESHOLD: "1" });
 
     const result = await server.callTool({
       name: "trigger_incremental_update",
@@ -125,10 +131,58 @@ describe("MCP server CHANGE_FILE_THRESHOLD (#605)", () => {
     expect(result.isError).toBe(true);
   }, 60_000);
 
+  it.each(["local-git", "local-folder"] as const)(
+    "should cap the update history at the configured limit: %s",
+    async (source) => {
+      const storePath = join(workDir, "data", "repositories.json");
+      const stored = JSON.parse(await readFile(storePath, "utf8")) as RepositoryMetadataFile;
+      const repo = stored.repositories["demo"]!;
+      const oldEntry: UpdateHistoryEntry = {
+        timestamp: "2025-01-01T00:00:00.000Z",
+        previousCommit: "old",
+        newCommit: "old",
+        filesAdded: 0,
+        filesModified: 0,
+        filesDeleted: 0,
+        chunksUpserted: 0,
+        chunksDeleted: 0,
+        durationMs: 1,
+        errorCount: 0,
+        status: "success",
+      };
+      const url = source === "local-folder" ? null : repo.url;
+      stored.repositories["demo"] = {
+        ...repo,
+        source,
+        url,
+        // Nothing to process, so the update succeeds and only adds a history entry
+        excludePatterns: ["**/*"],
+        updateHistory: [oldEntry, oldEntry],
+      };
+      await writeFile(storePath, JSON.stringify(stored));
+      if (source === "local-folder") {
+        await writeFile(join(workDir, "repo", "new.ts"), "export const n = 1;\n");
+      }
+      const server = await connect({ UPDATE_HISTORY_LIMIT: "2" });
+
+      const result = await server.callTool({
+        name: "trigger_incremental_update",
+        arguments: { repository: "demo" },
+      });
+
+      expect(result.isError ?? false).toBe(false);
+      const after = JSON.parse(await readFile(storePath, "utf8")) as RepositoryMetadataFile;
+      const history = after.repositories["demo"]?.updateHistory;
+      expect(history?.[0]?.timestamp).not.toBe(oldEntry.timestamp);
+      expect(history).toHaveLength(2);
+    },
+    60_000
+  );
+
   it.each(["abc", "-1"])(
     "should report an invalid limit instead of running the update: %s",
     async (value) => {
-      const server = await connect(value);
+      const server = await connect({ CHANGE_FILE_THRESHOLD: value });
 
       const result = await server.callTool({
         name: "trigger_incremental_update",
