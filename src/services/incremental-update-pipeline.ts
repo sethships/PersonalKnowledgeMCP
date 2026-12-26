@@ -1237,6 +1237,7 @@ export class IncrementalUpdatePipeline {
         errors.push({
           path: `(embedding batch ${batchIndex}/${batchCount})`,
           error: `${errorMessage} (${batch.length} chunks across ${affectedFiles.length} files lost)`,
+          affectedFiles,
         });
         logger.error(
           {

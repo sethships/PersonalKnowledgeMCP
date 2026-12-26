@@ -317,7 +317,8 @@ export class LocalFolderUpdateCoordinator {
       // — silent permanent data loss in the index. If the file had no prior
       // fingerprint (it was an `added` change that errored), drop it from the
       // manifest entirely so the next walk reports it as `added` again.
-      const errorPaths = new Set(pipelineResult.errors.map((e) => e.path));
+      // A failed embedding batch names its files in `affectedFiles`, not in `path`.
+      const errorPaths = new Set(pipelineResult.errors.flatMap((e) => e.affectedFiles ?? [e.path]));
       for (const errPath of errorPaths) {
         const prior = priorManifest.files[errPath];
         if (prior) {
