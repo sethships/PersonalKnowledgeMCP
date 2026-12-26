@@ -13,7 +13,11 @@ import { join } from "node:path";
 import { LocalFolderUpdateCoordinator } from "../../src/services/local-folder-update-coordinator.js";
 import { LocalFolderChangeDetector } from "../../src/services/local-folder-change-detector.js";
 import { FileManifestStoreImpl } from "../../src/services/file-manifest-store.js";
-import type { IncrementalUpdatePipeline } from "../../src/services/incremental-update-pipeline.js";
+import { IncrementalUpdatePipeline } from "../../src/services/incremental-update-pipeline.js";
+import { FileChunker } from "../../src/ingestion/file-chunker.js";
+import type { EmbeddingProvider } from "../../src/providers/index.js";
+import type { ChromaStorageClient } from "../../src/storage/index.js";
+import pino from "pino";
 import type { RepositoryInfo, RepositoryMetadataService } from "../../src/repositories/types.js";
 import type { UpdateResult } from "../../src/services/incremental-update-types.js";
 import { initializeLogger, resetLogger } from "../../src/logging/index.js";
@@ -345,6 +349,74 @@ describe("LocalFolderUpdateCoordinator", () => {
     expect(persisted.files["bad.ts"]?.sizeBytes).toBe(seededBad.sizeBytes);
     expect(persisted.files["bad.ts"]?.mtimeMs).toBe(seededBad.mtimeMs);
   });
+
+  // Lines per file, embedding call that fails, files that must be retried.
+  // 1700 lines make about 70 chunks, so two such files span two batches of 100:
+  // the second batch holds chunks of b.ts only.
+  it.each([
+    ["the only batch", 1, 1, ["a.ts", "b.ts"]],
+    ["a later batch", 1700, 2, ["b.ts"]],
+  ] as const)(
+    "retries the files of a failed embedding batch on the next run: %s (#605)",
+    async (_case, lines, failingCall, expectedRetries) => {
+      const write = (name: string, version: string): Promise<void> =>
+        writeFile(
+          join(testDir, name),
+          Array.from(
+            { length: lines },
+            (_, i) =>
+              `export const ${version}${i} = "padding-padding-padding-padding-padding-${i}";`
+          ).join("\n")
+        );
+      await write("a.ts", "old");
+      await write("b.ts", "old");
+      const repo = makeRepo("batchFailure", testDir);
+      const detector = new LocalFolderChangeDetector(store);
+      const seed = await detector.detect(repo);
+      await store.saveManifest(
+        repo.name,
+        detector.buildNextManifest(repo.name, seed.nextManifestFiles)
+      );
+      await write("a.ts", "changed");
+      await write("b.ts", "changed");
+
+      let calls = 0;
+      const pipeline = new IncrementalUpdatePipeline(
+        new FileChunker(),
+        {
+          providerId: "test",
+          modelId: "test",
+          dimensions: 1,
+          generateEmbeddings: async (texts: string[]) => {
+            if (++calls === failingCall) throw new Error("connection reset");
+            return texts.map(() => [0.1]);
+          },
+        } as unknown as EmbeddingProvider,
+        {
+          deleteDocumentsByFilePrefix: async () => 1,
+          upsertDocuments: async () => {},
+        } as unknown as ChromaStorageClient,
+        pino({ level: "silent" })
+      );
+      const coord = new LocalFolderUpdateCoordinator(
+        makeMetadataService(repo),
+        pipeline,
+        detector,
+        store
+      );
+      const pendingFiles = async (): Promise<string[]> =>
+        (await detector.detect(repo)).changes.map((change) => change.path).sort();
+
+      const first = await coord.updateRepository(repo.name);
+      expect(first.errors).toHaveLength(1);
+      expect(await pendingFiles()).toEqual([...expectedRetries]);
+
+      const second = await coord.updateRepository(repo.name);
+      expect(second.errors).toHaveLength(0);
+      expect(second.stats.filesModified).toBe(expectedRetries.length);
+      expect(await pendingFiles()).toEqual([]);
+    }
+  );
 
   it("refuses to run for a repository whose source is not local-folder", async () => {
     const repo = { ...makeRepo("wrongSource", testDir), source: "git-remote" as const };
