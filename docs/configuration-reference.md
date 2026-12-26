@@ -390,6 +390,9 @@ docker compose --profile default up -d     # Single instance (backwards compatib
 
 The setting has no effect unless the command is running. See [Automatic Index Updates](automatic-updates.md).
 
+`auto-update` does not reclaim locks older than `UPDATE_STALE_LOCK_MS`. It skips the repository until you
+run `pk-mcp reset-update <repository> --recover`.
+
 ---
 
 ## Enterprise Features

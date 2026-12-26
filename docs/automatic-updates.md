@@ -6,6 +6,9 @@ does not matter who or what merged the change.
 
 ## Quick Start
 
+Build the CLI first (`bun run build`). `pk-mcp` is available after `bun link`; without it, use
+`bun run cli` instead.
+
 1. Set the period in `.env`:
 
    ```bash
@@ -48,7 +51,9 @@ For each repository, one after another:
 
 The checker never uses `--force`, repair or reset. If an update is refused (for example after a force
 push, or because too many files changed), the reason is recorded, and it is tried again at the next
-check. Follow the reason shown by `pk-mcp status` to resolve it.
+check. Follow the reason shown by `pk-mcp status` to resolve it. Two failures are not tried again: files
+that failed in an otherwise successful update, and updates that set the status to `error`. See
+[Outcomes](#outcomes) for both.
 
 Only one checker runs per data directory. A second one stops with an error. The operating system
 releases the lock when the process ends, including after a crash. Run the checker on the host that
@@ -59,16 +64,26 @@ container and its host.
 
 | Outcome | Meaning |
 |---------|---------|
-| `updated` | New commits were indexed. |
+| `updated` | New commits were indexed. If errors are shown, some files are missing or outdated and are not retried: see below. |
 | `current` | Nothing new. `pk-mcp status` does not list these repositories. |
 | `skipped` | Not checked. The reason is shown. |
 | `failed` | The check or the update failed. The reason is shown, and the other repositories still run. |
 
+If an `updated` repository shows errors, fix the cause first. The message stays visible as the last error
+until a newer one replaces it.
+
+- **File errors:** run `pk-mcp repair <repository>` to add missing files. If a file is still outdated,
+  run `pk-mcp update <repository> --force`.
+- **Graph errors:** run `pk-mcp graph populate <repository> --force`. Search is not affected.
+
 Repositories are skipped when:
 
 - **An update is in progress.** The checker does not take over a running or interrupted update. If no
-  update is running, clear the flag with `pk-mcp reset-update <repository>`.
-- **The status is not `ready`.** Fix the cause, then re-index.
+  update is running, recover with `pk-mcp reset-update <repository> --recover`. It resumes the update, or
+  runs a full re-index if it cannot resume. Without `--recover` the command only clears the flag and sets
+  the status to `error`, and the repository stays skipped until `pk-mcp update <repository> --force`.
+- **The status is not `ready`.** An update in which most or all files fail sets the status to `error`.
+  Fix the cause, then run `pk-mcp update <repository> --force`.
 - **The source is `local-folder`.** Folders have no commits to compare. Use the file watcher or
   `pk-mcp update` for them.
 
@@ -86,6 +101,9 @@ branches or change files.
 - Commits that exist only on the remote are **not** indexed or reported. They are picked up after you
   pull.
 - If you switch the checkout to another branch, the index follows it to that branch.
+- Uncommitted edits do not start an update. But an update reads the files as they are on disk, so
+  uncommitted edits to files changed by the new commits are indexed too. They typically stay in the index
+  until a later commit changes those files.
 
 If the index should follow the remote branch instead, you can register the repository by URL. The tool
 then keeps its own clone under `CLONE_PATH` and your checkout is not involved. This is a manual step and
@@ -102,17 +120,25 @@ pk-mcp search "some known function" --repo my-app-remote
 pk-mcp remove my-app
 ```
 
-Private repositories need `GITHUB_PAT` (or `GIT_PAT` for other hosts) in `.env`.
+Private repositories need `GITHUB_PAT` (or `GIT_PAT` for other hosts) in `.env`. Checking a repository
+with a token needs git 2.31 or later. With an older git the check fails and says so.
 
 ## Keeping It Running
 
-The command exits when it cannot reach ChromaDB at start, so each setup below starts it again. Replace
+The command exits with an error when it cannot reach ChromaDB, or the graph database if one is
+configured, at start. Each setup below then starts it again. Replace
 `/path/to/PersonalKnowledgeMCP` with your installation. It must be the working directory, because `.env`
 and the default data paths are relative to it. Run `bun run build` first.
 
-Stop the checker with Ctrl+C or SIGTERM: a running update then finishes before the process exits. A
-hard kill during an update leaves that repository marked as in progress, and it is skipped until you
-run `pk-mcp reset-update <repository>`.
+Also adjust the path to `bun` if yours differs (`which bun`, or `(Get-Command bun).Source` in PowerShell).
+On Linux and macOS, services typically get a shorter `PATH` than your shell. `git` must be on it, and
+`dotnet` too if you use the code graph with C#. If one is missing, set `PATH` with `Environment=PATH=...`
+(systemd) or the `EnvironmentVariables` key (launchd). Keep tokens in `.env`, not in these files.
+
+Stop the checker with Ctrl+C or, on Linux and macOS, SIGTERM. A running update then finishes before the
+process exits. Send the signal once: a second one kills the process. A hard kill, or a reboot during a
+long update, can leave a repository marked as in progress. It is then skipped until you run
+`pk-mcp reset-update <repository> --recover`.
 
 ### Windows (Task Scheduler)
 
@@ -130,10 +156,22 @@ Register-ScheduledTask -TaskName "pk-mcp auto-update" `
   -Action $action -Trigger $trigger -Settings $settings
 ```
 
-The 10 minute repetition only restarts the command when it is not running. It is not the check period.
-The task runs while you are logged in and shows a console window. To hide the window, select "Run
-whether user is logged on or not" in the task's properties. Ending the task from Task Scheduler is a
-hard kill.
+The 10 minute repetition only starts the command when it is not running. It is not the check period.
+The task runs while you are logged in and shows a console window.
+
+To stop it, disable the task first, or it starts again within 10 minutes. Then press Ctrl+C in its window:
+
+```powershell
+Disable-ScheduledTask -TaskName "pk-mcp auto-update"
+```
+
+To start it again, for example after a setting or token change, run `Enable-ScheduledTask` with the same
+name.
+
+Treat closing the window, logging off, and ending the task from Task Scheduler as hard kills. You can hide
+the window with "Run whether user is logged on or not" in the task's properties, but Ctrl+C is then not
+available. In that case disable the task, wait until `pk-mcp status` shows a check that has just finished,
+and then end the task. The next check typically starts one period after the previous one started.
 
 ### Linux (systemd user unit)
 
@@ -162,8 +200,13 @@ Then enable it. `enable-linger` keeps it running while you are logged out.
 systemctl --user daemon-reload
 systemctl --user enable --now pk-mcp-auto-update
 loginctl enable-linger "$USER"
-journalctl --user -u pk-mcp-auto-update   # output
+journalctl --user -u pk-mcp-auto-update              # output
+systemctl --user restart pk-mcp-auto-update          # after a setting or token change
+systemctl --user disable --now pk-mcp-auto-update    # stop and keep it stopped
 ```
+
+The 15 minutes in the unit apply to these commands. At shutdown the system typically waits for a shorter
+time, so a reboot can still interrupt a long update.
 
 ### macOS (launchd)
 
@@ -197,17 +240,22 @@ Create `~/Library/LaunchAgents/pk-mcp.auto-update.plist`:
   <!-- Seconds a running update gets to finish on stop -->
   <key>ExitTimeOut</key>
   <integer>900</integer>
+  <!-- launchd does not expand ~ -->
   <key>StandardOutPath</key>
-  <string>/tmp/pk-mcp-auto-update.log</string>
+  <string>/Users/you/Library/Logs/pk-mcp-auto-update.log</string>
   <key>StandardErrorPath</key>
-  <string>/tmp/pk-mcp-auto-update.log</string>
+  <string>/Users/you/Library/Logs/pk-mcp-auto-update.log</string>
 </dict>
 </plist>
 ```
 
 ```bash
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/pk-mcp.auto-update.plist
+launchctl bootout gui/$(id -u)/pk-mcp.auto-update    # stop; run bootstrap again to start
 ```
+
+After a setting or token change, run `bootout` and then `bootstrap`. A macOS shutdown can cut the wait for
+a running update short.
 
 ## Related Documentation
 

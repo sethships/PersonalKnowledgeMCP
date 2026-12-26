@@ -493,8 +493,9 @@ bun run cli update-all
 
 **Automatic Updates:**
 ```bash
-# Check for new commits every 15 minutes and update what changed (runs until stopped)
-AUTO_UPDATE_INTERVAL_MINUTES=15 bun run cli auto-update
+# Check for new commits on a period and update what changed.
+# Set AUTO_UPDATE_INTERVAL_MINUTES=15 in .env, then (runs until stopped):
+bun run cli auto-update
 ```
 See [Automatic Index Updates](docs/automatic-updates.md) for setup on Windows, Linux and macOS.
 

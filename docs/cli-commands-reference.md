@@ -307,8 +307,8 @@ then exits at once with code 0. Invalid values are rejected with exit code 1.
 
 **Examples**:
 ```bash
-# Check every 15 minutes
-AUTO_UPDATE_INTERVAL_MINUTES=15 pk-mcp auto-update
+# Set AUTO_UPDATE_INTERVAL_MINUTES=15 in .env, then (runs until stopped):
+pk-mcp auto-update
 ```
 
 **Output**: One line per check, plus one line for each repository that was updated, skipped or failed.
