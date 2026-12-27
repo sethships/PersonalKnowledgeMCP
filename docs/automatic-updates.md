@@ -43,9 +43,9 @@ The value is read at start. Restart the command after changing it, or after chan
 
 For each repository, one after another:
 
-1. Read the current commit. For a repository registered by URL, this is the tip of the tracked branch on
-   the remote, read with one `git ls-remote`. For a [local checkout](#local-checkouts-local-git), it is
-   the checkout's `HEAD`. Nothing is downloaded.
+1. Read the current commit of the [followed branch](#which-branch-is-followed). For a repository
+   registered by URL, this is the tip of that branch on the remote, read with one `git ls-remote`. For a
+   [local checkout](#local-checkouts-local-git), it is the checkout's `HEAD`. Nothing is downloaded.
 2. If that commit is already indexed, stop. No update starts and nothing is embedded.
 3. Otherwise run the same incremental update as `pk-mcp update <repository>`.
 
@@ -54,6 +54,25 @@ push, or because too many files changed), the reason is recorded, and it is trie
 check. Follow the reason shown by `pk-mcp status` to resolve it. Two failures are not tried again: files
 that failed in an otherwise successful update, and updates that set the status to `error`. See
 [Outcomes](#outcomes) for both.
+
+### Which Branch Is Followed
+
+| Repository | Followed branch |
+|------------|-----------------|
+| Registered by URL | The branch it was registered with (`pk-mcp index <url> --branch`, otherwise the remote's default branch). |
+| Local checkout | The default branch: the one `origin/HEAD` points at, or `main` or `master` if that is not set. |
+
+To follow another branch, set it for the repository. The choice is stored with the repository, survives
+restarts and re-indexing, and applies from the next check:
+
+```bash
+pk-mcp auto-update-branch my-app develop   # follow develop
+pk-mcp auto-update-branch my-app --clear   # follow the default branch again
+```
+
+`pk-mcp status` shows the followed branch of each repository. The choice applies to automatic updates only.
+`pk-mcp update` and the MCP update tool work as before: a repository registered by URL is updated to the
+branch it was registered with, and the next check then moves the index back to the chosen branch.
 
 Only one checker runs per data directory. A second one stops with an error. The operating system
 releases the lock when the process ends, including after a crash. Run the checker on the host that
@@ -65,7 +84,7 @@ container and its host.
 | Outcome | Meaning |
 |---------|---------|
 | `updated` | New commits were indexed. If errors are shown, some files are missing or outdated and are not retried: see below. |
-| `current` | Nothing new. `pk-mcp status` does not list these repositories. |
+| `current` | Nothing new. |
 | `skipped` | Not checked. The reason is shown. |
 | `failed` | The check or the update failed. The reason is shown, and the other repositories still run. |
 
@@ -84,6 +103,8 @@ Repositories are skipped when:
   the status to `error`, and the repository stays skipped until `pk-mcp update <repository> --force`.
 - **The status is not `ready`.** An update in which most or all files fail sets the status to `error`.
   Fix the cause, then run `pk-mcp update <repository> --force`.
+- **A local checkout is not on the followed branch,** or has a detached `HEAD`. The index stays at the last
+  indexed commit until the checkout is back on that branch.
 - **The source is `local-folder`.** Folders have no commits to compare. Use the file watcher or
   `pk-mcp update` for them.
 
@@ -93,14 +114,15 @@ periods. `pk-mcp status --json` has the same data under `autoUpdate`. The record
 
 ## Local Checkouts (`local-git`)
 
-A repository registered by path (`pk-mcp index <path>`) is your own working checkout. The index follows
-whatever is checked out: when `HEAD` differs from the indexed commit, the next check updates the index.
-This is a local, read-only comparison. The checker does not contact the remote, fetch, pull, switch
+A repository registered by path (`pk-mcp index <path>`) is your own working checkout. While it
+is on the [followed branch](#which-branch-is-followed) and `HEAD` differs from the indexed commit, the next
+check updates the index. This is a local, read-only comparison. The checker does not contact the remote, fetch, pull, switch
 branches or change files.
 
 - Commits that exist only on the remote are **not** indexed or reported. They are picked up after you
   pull.
-- If you switch the checkout to another branch, the index follows it to that branch.
+- While you work on another branch, the repository is skipped and the index does not change. A manual
+  `pk-mcp update` still indexes whatever is checked out.
 - Uncommitted edits do not start an update. But an update reads the files as they are on disk, so
   uncommitted edits to files changed by the new commits are indexed too. They typically stay in the index
   until a later commit changes those files.

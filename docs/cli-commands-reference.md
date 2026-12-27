@@ -13,6 +13,7 @@ Complete reference for all Personal Knowledge MCP command-line interface command
   - [update](#update---update-repository)
   - [update-all](#update-all---update-all-repositories)
   - [auto-update](#auto-update---update-automatically)
+  - [auto-update-branch](#auto-update-branch---choose-the-followed-branch)
   - [history](#history---view-update-history)
   - [reset-update](#reset-update---reset-stuck-update)
 - [Service Commands](#service-commands)
@@ -316,6 +317,37 @@ pk-mcp auto-update
 
 > **See Also**: [Automatic Index Updates](automatic-updates.md) for outcomes, local checkouts, and setup
 > on Windows, Linux and macOS.
+
+---
+
+### auto-update-branch - Choose the Followed Branch
+
+Choose the branch that `auto-update` follows for a repository. Manual updates do not use it.
+
+**Syntax**:
+```bash
+pk-mcp auto-update-branch <repository-name> <branch>
+pk-mcp auto-update-branch <repository-name> --clear
+```
+
+**Arguments**:
+| Argument | Required | Description |
+|----------|----------|-------------|
+| `repository-name` | Yes | Repository name |
+| `branch` | Unless `--clear` is given | Branch to follow. Names git does not accept are rejected. |
+
+**Options**:
+| Option | Short | Description |
+|--------|-------|-------------|
+| `--clear` | - | Follow the default branch again |
+
+**Examples**:
+```bash
+pk-mcp auto-update-branch my-api develop
+pk-mcp auto-update-branch my-api --clear
+```
+
+> **See Also**: [Which Branch Is Followed](automatic-updates.md#which-branch-is-followed) for the default.
 
 ---
 

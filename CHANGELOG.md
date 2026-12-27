@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - `pk-mcp auto-update` checks repositories for new commits every `AUTO_UPDATE_INTERVAL_MINUTES` and
   updates them; `pk-mcp status` shows the last check (#607)
+- Automatic updates of a local checkout run only while it is on its default branch.
+  `pk-mcp auto-update-branch` chooses another branch to follow for a repository (#607)
 
 ### Fixed
 - CLI updates use the current `GITHUB_PAT` / `GIT_PAT` instead of the token stored in the clone. For hosts
