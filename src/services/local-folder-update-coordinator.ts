@@ -33,7 +33,7 @@ import type {
   RepositoryInfo,
   UpdateHistoryEntry,
 } from "../repositories/types.js";
-import type { IncrementalUpdatePipeline } from "./incremental-update-pipeline.js";
+import { IncrementalUpdatePipeline } from "./incremental-update-pipeline.js";
 import { addHistoryEntry } from "../repositories/metadata-store.js";
 import type { CoordinatorResult } from "./incremental-update-coordinator-types.js";
 import {
@@ -42,6 +42,7 @@ import {
 } from "./incremental-update-coordinator-errors.js";
 import { isStaleUpdateLock, formatElapsedTime } from "./interrupted-update-detector.js";
 import { FileManifestStoreImpl, FILE_MANIFEST_EMPTY_GENERATED_AT } from "./file-manifest-store.js";
+import type { FileManifestEntry } from "./file-manifest-store.js";
 import { LocalFolderChangeDetector } from "./local-folder-change-detector.js";
 
 /** Configuration accepted by the coordinator constructor. */
@@ -317,7 +318,8 @@ export class LocalFolderUpdateCoordinator {
       // — silent permanent data loss in the index. If the file had no prior
       // fingerprint (it was an `added` change that errored), drop it from the
       // manifest entirely so the next walk reports it as `added` again.
-      const errorPaths = new Set(pipelineResult.errors.map((e) => e.path));
+      // A failed embedding batch names its files in `affectedFiles`, not in `path`.
+      const errorPaths = new Set(pipelineResult.errors.flatMap((e) => e.affectedFiles ?? [e.path]));
       for (const errPath of errorPaths) {
         const prior = priorManifest.files[errPath];
         if (prior) {
@@ -381,13 +383,37 @@ export class LocalFolderUpdateCoordinator {
         this.updateHistoryLimit
       );
 
+      // Content changed, but errors kept every chunk from being stored. This can
+      // still be "partial", because one failed batch is a single error.
+      const nothingStored =
+        pipelineResult.stats.filesAdded + pipelineResult.stats.filesModified > 0 &&
+        pipelineResult.stats.chunksUpserted === 0 &&
+        pipelineResult.errors.length > 0;
+
+      // Count files by manifest entries, not by pipeline stats: the stats include
+      // files whose chunks were lost, and those are added again on the next run.
+      const { includeExtensions, excludePatterns } = repo;
+      const countIndexable = (files: Record<string, FileManifestEntry>): number =>
+        IncrementalUpdatePipeline.selectProcessableChanges(
+          Object.keys(files).map((path) => ({ path, status: "modified" })),
+          includeExtensions,
+          excludePatterns
+        ).length;
+      const fileCountDelta = manifestRewritten
+        ? countIndexable(nextManifestFiles) - countIndexable(priorManifest.files)
+        : 0;
+
       const updatedMetadata: RepositoryInfo = {
         ...repo,
         updateHistory: updatedHistory,
-        lastIncrementalUpdateAt: new Date().toISOString(),
+        // Reported as "last indexed", so it advances only when the index did.
+        // The time of an unsuccessful attempt is kept in updateHistory.
+        lastIncrementalUpdateAt:
+          historyStatus === "failed" || nothingStored
+            ? repo.lastIncrementalUpdateAt
+            : new Date().toISOString(),
         incrementalUpdateCount: (repo.incrementalUpdateCount || 0) + 1,
-        fileCount:
-          repo.fileCount + pipelineResult.stats.filesAdded - pipelineResult.stats.filesDeleted,
+        fileCount: repo.fileCount + fileCountDelta,
         chunkCount:
           repo.chunkCount +
           pipelineResult.stats.chunksUpserted -

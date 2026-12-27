@@ -388,6 +388,27 @@ describe("GitHubClientImpl", () => {
       );
 
       expect(result.files.length).toBe(100);
+      expect(result.filesTruncated).toBeUndefined();
+    });
+
+    test.each([
+      [299, undefined],
+      [300, true],
+    ])("flags a comparison at the API file cap: %i files (#605)", async (count, expected) => {
+      const files = Array.from({ length: count }, (_, i) => ({
+        filename: `file${i}.ts`,
+        status: "modified",
+      }));
+      mockAPI.setCompareResponse(createMockCompareResponse({ files }));
+
+      const result = await client.compareCommits(
+        TEST_REPOS.valid.owner,
+        TEST_REPOS.valid.repo,
+        TEST_SHAS.base,
+        TEST_SHAS.head
+      );
+
+      expect(result.filesTruncated).toBe(expected);
     });
 
     describe("input validation", () => {

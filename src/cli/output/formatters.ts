@@ -10,6 +10,7 @@ import type { AutoUpdateStatus } from "../../services/auto-update-service.js";
 import Table from "cli-table3";
 import chalk from "chalk";
 import type { RepositoryInfo, UpdateHistoryEntry } from "../../repositories/types.js";
+import { getLastIndexedTimestamp } from "../../repositories/types.js";
 import type { SearchResult } from "../../services/types.js";
 
 /**
@@ -348,9 +349,6 @@ export function createRepositoryTable(
   for (const repo of repositories) {
     const displayRepo = repo as RepositoryDisplayInfo;
 
-    // Determine which timestamp to use for "Last Update"
-    const updateTime = repo.lastIncrementalUpdateAt || repo.lastIndexedAt;
-
     // Determine status indicator
     let statusIndicator: string;
     if (hasUpdateCheck && displayRepo.updateStatus) {
@@ -366,7 +364,7 @@ export function createRepositoryTable(
       repo.fileCount.toString(),
       repo.chunkCount.toString(),
       formatShortSha(repo.lastIndexedCommitSha),
-      formatRelativeTime(updateTime),
+      formatRelativeTime(getLastIndexedTimestamp(repo)),
       repo.incrementalUpdateCount !== undefined ? repo.incrementalUpdateCount.toString() : "-",
       statusIndicator,
     ]);
@@ -581,7 +579,7 @@ export function createHistoryTable(
       "\n\n" +
       chalk.bold("Repository status:") +
       "\n  " +
-      chalk.gray(`Last indexed: ${formatDate(repoInfo.lastIndexedAt)}`) +
+      chalk.gray(`Last indexed: ${formatDate(getLastIndexedTimestamp(repoInfo))}`) +
       "\n  " +
       chalk.gray(`File count: ${repoInfo.fileCount}`) +
       "\n  " +
@@ -651,6 +649,7 @@ export function formatHistoryJson(
       totalEntries: history.length,
       repositoryInfo: {
         lastIndexedAt: repoInfo.lastIndexedAt,
+        lastIncrementalUpdateAt: repoInfo.lastIncrementalUpdateAt,
         fileCount: repoInfo.fileCount,
         chunkCount: repoInfo.chunkCount,
         status: repoInfo.status,

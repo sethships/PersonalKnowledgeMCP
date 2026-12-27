@@ -32,6 +32,7 @@ import {
   TEST_COMMIT_SHAS,
 } from "../../fixtures/incremental-update-fixtures.js";
 import { initializeLogger, resetLogger } from "../../../src/logging/index.js";
+import { ChangeThresholdExceededError } from "../../../src/services/incremental-update-coordinator-errors.js";
 
 describe("Update All Command", () => {
   let mockDeps: CliDependencies;
@@ -199,6 +200,24 @@ describe("Update All Command", () => {
       // All 3 repos should be attempted
       expect(mockUpdateRepository).toHaveBeenCalledTimes(3);
       expect(mockUpdateRepository).toHaveBeenNthCalledWith(3, "repo3");
+    });
+
+    it("should print why a repository was refused in the default output (#605)", async () => {
+      mockListRepositories.mockResolvedValue([createSampleRepo("repo1")]);
+      mockUpdateRepository.mockRejectedValue(new ChangeThresholdExceededError("repo1", 650, 500));
+      // The spinner writes to stderr, not through console.log
+      const stderrSpy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+
+      try {
+        await updateAllCommand({}, mockDeps);
+
+        const output = stderrSpy.mock.calls.map((call) => String(call[0])).join("");
+        for (const text of ["repo1 failed", "650", "500", "CHANGE_FILE_THRESHOLD"]) {
+          expect(output).toContain(text);
+        }
+      } finally {
+        stderrSpy.mockRestore();
+      }
     });
 
     it("should display summary line with counts", async () => {

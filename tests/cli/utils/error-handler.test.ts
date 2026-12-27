@@ -22,6 +22,7 @@ import {
   SearchOperationError,
 } from "../../../src/services/errors.js";
 import { RepositoryMetadataError } from "../../../src/repositories/errors.js";
+import { ChangeThresholdExceededError } from "../../../src/services/incremental-update-coordinator-errors.js";
 
 describe("Error Handler", () => {
   let consoleErrorSpy: Mock<() => void>;
@@ -31,6 +32,18 @@ describe("Error Handler", () => {
     consoleErrorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
     processExitSpy = vi.spyOn(process, "exit").mockImplementation(() => {
       throw new Error("process.exit called");
+    });
+  });
+
+  describe("Incremental update errors", () => {
+    it("should tell the user how to raise the changed-file limit for one run (#605)", () => {
+      const error = new ChangeThresholdExceededError("test-repo", 650, 500);
+
+      expect(() => handleCommandError(error)).toThrow("process.exit called");
+      for (const text of ["Too Many Changes", "650", "500", "CHANGE_FILE_THRESHOLD"]) {
+        expect(consoleErrorSpy).toHaveBeenCalledWith(expect.stringContaining(text));
+      }
+      expect(processExitSpy).toHaveBeenCalledWith(1);
     });
   });
 
