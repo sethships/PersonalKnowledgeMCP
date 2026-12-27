@@ -5,6 +5,7 @@
  */
 
 import type { AggregateMetrics } from "../../services/metrics-types.js";
+import type { AutoUpdateStatus } from "../../services/auto-update-service.js";
 
 import Table from "cli-table3";
 import chalk from "chalk";
@@ -374,6 +375,36 @@ export function createRepositoryTable(
 }
 
 /**
+ * Format the state of automatic updates
+ *
+ * @param status - Status record written by `pk-mcp auto-update`
+ * @param now - Current time in epoch milliseconds (injectable for tests)
+ * @returns Formatted text ready to print
+ */
+export function formatAutoUpdateStatus(status: AutoUpdateStatus, now: number = Date.now()): string {
+  const lines = [
+    chalk.bold("\nAutomatic Updates: ") +
+      `every ${status.intervalMinutes} min, last check ${formatDate(status.lastCheckAt)} UTC`,
+  ];
+  // Two periods without a finished check: stopped, or busy with a long update
+  if (now - new Date(status.lastCheckAt).getTime() > 2 * status.intervalMinutes * 60_000) {
+    lines.push(chalk.yellow("  Overdue: check that 'pk-mcp auto-update' is running"));
+  }
+  for (const [name, { outcome, detail, branch }] of Object.entries(status.repositories)) {
+    const color = outcome === "failed" ? chalk.red : chalk.gray;
+    const follows = branch ? ` (follows '${branch}')` : "";
+    lines.push(`  ${name}: ${color(outcome)}${follows}${detail ? ` - ${detail}` : ""}`);
+  }
+  if (status.lastError) {
+    const { at, repository, message } = status.lastError;
+    lines.push(
+      `  Last error: ${formatDate(at)} UTC${repository ? ` ${repository}` : ""}: ${message}`
+    );
+  }
+  return lines.join("\n");
+}
+
+/**
  * Create a formatted table of search results
  *
  * @param results - List of search results
@@ -434,10 +465,12 @@ export function createSearchResultsTable(results: SearchResult[], queryTimeMs: n
  * Format repositories as JSON
  *
  * @param repositories - List of repository information
+ * @param autoUpdate - State of automatic updates, if they have ever run
  * @returns Pretty-printed JSON string
  */
 export function formatRepositoriesJson(
-  repositories: RepositoryInfo[] | RepositoryDisplayInfo[]
+  repositories: RepositoryInfo[] | RepositoryDisplayInfo[],
+  autoUpdate?: AutoUpdateStatus | null
 ): string {
   return JSON.stringify(
     {
@@ -475,6 +508,7 @@ export function formatRepositoriesJson(
 
         return baseInfo;
       }),
+      ...(autoUpdate && { autoUpdate }),
     },
     null,
     2

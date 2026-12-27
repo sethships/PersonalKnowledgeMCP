@@ -321,6 +321,18 @@ export interface RepositoryInfo {
    */
   updateStartedAt?: string;
 
+  /**
+   * Branch that `pk-mcp auto-update` follows, chosen by the user.
+   *
+   * Set only by `pk-mcp auto-update-branch`. Unlike `branch`, it is never derived
+   * from what was checked out at index time, and manual updates do not use it.
+   * Without it, automatic updates follow the default branch of a local checkout,
+   * or `branch` of a repository registered by URL.
+   *
+   * @example "develop"
+   */
+  autoUpdateBranch?: string;
+
   // ─────────────────────────────────────────────────────────────────────────────
   // Local Folder + Multi-tier Fields (Optional — Phase A foundation)
   // ─────────────────────────────────────────────────────────────────────────────

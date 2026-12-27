@@ -696,14 +696,24 @@ describe("IncrementalUpdateCoordinator", () => {
           localPath: cloneDir,
           lastIndexedCommitSha: baseSha,
         });
+        // Rename detection could download file contents into the user's checkout (#607),
+        // so a rename is listed as a deletion plus an addition
+        const expected = allChanges.flatMap((change): FileChange[] =>
+          change.status === "renamed" && change.previousPath
+            ? [
+                { path: change.previousPath, status: "deleted" },
+                { path: change.path, status: "added" },
+              ]
+            : [change]
+        );
 
-        const result = await createCoordinator(4).updateRepository("test-repo");
+        const result = await createCoordinator(5).updateRepository("test-repo");
 
         expect(result.status).toBe("updated");
         const calls = (mockUpdatePipeline.processChanges as ReturnType<typeof mock>).mock.calls;
         const processed = calls[0]?.[0] as FileChange[];
         expect(processed.toSorted((a, b) => a.path.localeCompare(b.path))).toEqual(
-          allChanges.toSorted((a, b) => a.path.localeCompare(b.path))
+          expected.toSorted((a, b) => a.path.localeCompare(b.path))
         );
         expect(gitPull).not.toHaveBeenCalled();
         expect(repoState?.lastIndexedCommitSha).toBe(headSha);

@@ -58,6 +58,16 @@ export interface CoordinatorConfig {
    * same way as {@link githubPat} when refreshing the `origin` URL.
    */
   gitPat?: string;
+
+  /**
+   * Milliseconds without any output after which a git process is killed.
+   *
+   * Git has no limit of its own, so a remote that stops answering would hold
+   * `updateInProgress` and block a long-running caller forever.
+   *
+   * @default 600000 (10 minutes)
+   */
+  gitBlockTimeoutMs?: number;
 }
 
 /**

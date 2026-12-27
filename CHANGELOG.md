@@ -8,7 +8,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- Nothing yet
+- `pk-mcp auto-update` checks repositories for new commits every `AUTO_UPDATE_INTERVAL_MINUTES` and
+  updates them; `pk-mcp status` shows the last check (#607)
+- Automatic updates of a local checkout run only while it is on its default branch.
+  `pk-mcp auto-update-branch` chooses another branch to follow for a repository (#607)
+
+### Fixed
+- CLI updates use the current `GITHUB_PAT` / `GIT_PAT` instead of the token stored in the clone. For hosts
+  other than github.com this now also applies to updates started through the MCP server. `GIT_PAT` is sent
+  to every HTTPS host other than github.com and replaces the credentials in the clone's `origin` URL, so a
+  repository on a second host that relied on a credential helper now gets this token instead (#607)
+- Updates end when git prints nothing for 10 minutes, instead of waiting forever for a remote that stopped
+  answering (#607)
+- A repository removed during an update is no longer registered again (#607)
+- Repeated retries of a failed update no longer fill the update history, and file or chunk counts that are
+  too low no longer block an update (#607)
+- Updates of a local checkout no longer download missing file contents into a partial clone (#607)
 
 ## [1.0.0] - 2026-01-18 (V1.0 Release: Phases 1-5 Complete)
 

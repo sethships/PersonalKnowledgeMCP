@@ -12,6 +12,8 @@ Complete reference for all Personal Knowledge MCP command-line interface command
   - [remove](#remove---remove-repository)
   - [update](#update---update-repository)
   - [update-all](#update-all---update-all-repositories)
+  - [auto-update](#auto-update---update-automatically)
+  - [auto-update-branch](#auto-update-branch---choose-the-followed-branch)
   - [history](#history---view-update-history)
   - [reset-update](#reset-update---reset-stuck-update)
 - [Service Commands](#service-commands)
@@ -177,7 +179,8 @@ pk-mcp status --metrics
 pk-mcp status --json
 ```
 
-**Output**: Table showing repository name, URL, file count, chunk count, last indexed timestamp, and status.
+**Output**: Table showing repository name, URL, file count, chunk count, last indexed timestamp, and status. If `auto-update` has run, the time and outcome of its last check
+and its most recent error follow (`autoUpdate` in the JSON output).
 
 **Status Icons**:
 - `ready` - Repository indexed and ready for search
@@ -288,6 +291,63 @@ pk-mcp update-all --json
 ```
 
 **Output**: Progress through each repository with individual results.
+
+---
+
+### auto-update - Update Automatically
+
+Check all repositories for new commits on a fixed period and update those that changed. Runs until
+stopped.
+
+**Syntax**:
+```bash
+pk-mcp auto-update
+```
+
+The period comes from `AUTO_UPDATE_INTERVAL_MINUTES`. `0` (the default) disables the command, which
+then exits at once with code 0. Invalid values are rejected with exit code 1.
+
+**Examples**:
+```bash
+# Set AUTO_UPDATE_INTERVAL_MINUTES=15 in .env, then (runs until stopped):
+pk-mcp auto-update
+```
+
+**Output**: One line per check, plus one line for each repository that was updated, skipped or failed.
+
+> **See Also**: [Automatic Index Updates](automatic-updates.md) for outcomes, local checkouts, and setup
+> on Windows, Linux and macOS.
+
+---
+
+### auto-update-branch - Choose the Followed Branch
+
+Choose the branch that `auto-update` follows for a repository. Manual updates do not use it.
+
+**Syntax**:
+```bash
+pk-mcp auto-update-branch <repository-name> <branch>
+pk-mcp auto-update-branch <repository-name> --clear
+```
+
+**Arguments**:
+| Argument | Required | Description |
+|----------|----------|-------------|
+| `repository-name` | Yes | Repository name |
+| `branch` | Unless `--clear` is given | Branch to follow. Names git does not accept are rejected. |
+
+**Options**:
+| Option | Short | Description |
+|--------|-------|-------------|
+| `--clear` | - | Follow the default branch again |
+
+**Examples**:
+```bash
+pk-mcp auto-update-branch my-api develop
+pk-mcp auto-update-branch my-api --clear
+```
+
+> **See Also**: [Which Branch Is Followed](automatic-updates.md#which-branch-is-followed) for the default.
 
 ---
 

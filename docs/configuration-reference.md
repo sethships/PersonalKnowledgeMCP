@@ -383,6 +383,17 @@ docker compose --profile default up -d     # Single instance (backwards compatib
 | `CHANGE_FILE_THRESHOLD` | No | `500` | Maximum number of changed files an incremental update accepts. Counts only files the update would process (indexable extensions, not excluded, deletions included). Above the limit the update is refused, because a full re-index is typically more efficient. `0` refuses any update with changes to process. Applies to git repositories only; `local-folder` sources have no limit. The MCP server reads it at startup, so restart the server after a change; if the value is not a number or is negative, CLI commands stop with an error, while the server still starts but its update tool returns that error. To raise it for one run, see [Troubleshooting](troubleshooting.md#error-change-count-exceeds-threshold). |
 | `UPDATE_STALE_LOCK_MS` | No | `3600000` | Lease for the `updateInProgress` lock. A lock older than this is treated as abandoned (hard kill, hung run) and reclaimed by the next update. Non-numeric or non-positive values fall back to the default. Raise it if legitimate updates on a large repository run longer than one hour. |
 
+### Automatic Updates
+
+| Variable | Required | Default | Description |
+|----------|----------|---------|-------------|
+| `AUTO_UPDATE_INTERVAL_MINUTES` | No | `0` | Period in whole minutes (up to `35791`) at which `pk-mcp auto-update` checks all repositories for new commits and updates them. `0` disables it. Invalid values are rejected. |
+
+The setting has no effect unless the command is running. See [Automatic Index Updates](automatic-updates.md).
+
+`auto-update` does not reclaim locks older than `UPDATE_STALE_LOCK_MS`. It skips the repository until you
+run `pk-mcp reset-update <repository> --recover`.
+
 ---
 
 ## Enterprise Features
@@ -456,6 +467,7 @@ causes "Authentication failed". No re-clone is required.
 - [Graph Tools Guide](graph-tools.md) - FalkorDB and knowledge graph usage
 - [FalkorDB Setup Guide](graph-database-setup.md) - FalkorDB installation and configuration
 - [CLI Commands Reference](cli-commands-reference.md) - Complete CLI documentation
+- [Automatic Index Updates](automatic-updates.md) - Periodic updates and per-OS setup
 - [Troubleshooting Guide](troubleshooting.md) - Common issues and solutions
 - [Claude Code Setup Guide](claude-code-setup.md) - MCP integration
 

@@ -491,6 +491,14 @@ bun run cli history my-project
 bun run cli update-all
 ```
 
+**Automatic Updates:**
+```bash
+# Check for new commits on a period and update what changed.
+# Set AUTO_UPDATE_INTERVAL_MINUTES=15 in .env, then (runs until stopped):
+bun run cli auto-update
+```
+See [Automatic Index Updates](docs/automatic-updates.md) for setup on Windows, Linux and macOS.
+
 ### Performance
 
 The MCP integration is optimized for fast response times:
@@ -1090,6 +1098,7 @@ bun test --watch
 - **[Configuration Reference](docs/configuration-reference.md)** - All environment variables and settings
 
 ### Feature Guides
+- **[Automatic Index Updates](docs/automatic-updates.md)** - Keep indexes current without manual updates
 - **[Embedding Provider Guide](docs/embedding-providers.md)** - OpenAI, Transformers.js, and Ollama configuration
 - **[Graph Tools Guide](docs/graph-tools.md)** - Dependency analysis and impact assessment tools
 - **[FalkorDB Setup Guide](docs/graph-database-setup.md)** - Knowledge graph database setup
