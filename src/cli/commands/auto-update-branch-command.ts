@@ -16,7 +16,10 @@ import { RepositoryNotFoundError } from "../../services/errors.js";
 /** Reject names git would refuse for a branch. Git gets the name as one argument, without a shell. */
 async function assertBranchName(name: string): Promise<void> {
   try {
-    await simpleGit().raw(["check-ref-format", "--branch", name]);
+    // Git prints the name it accepted. Inside a repository it expands a name such as
+    // `@{-1}` to the previously checked out branch, so the output must be the name itself.
+    const accepted = await simpleGit().raw(["check-ref-format", "--branch", name]);
+    if (accepted.trim() !== name) throw new Error("expanded");
   } catch {
     throw new Error(`'${name}' is not a valid branch name`);
   }
