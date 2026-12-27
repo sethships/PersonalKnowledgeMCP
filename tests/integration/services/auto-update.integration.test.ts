@@ -23,7 +23,7 @@ import {
 } from "bun:test";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
-import type { AddressInfo } from "node:net";
+import { createServer as createTcpServer, type AddressInfo, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -36,7 +36,7 @@ import { FileChunker } from "../../../src/ingestion/file-chunker.js";
 import { getComponentLogger, initializeLogger, resetLogger } from "../../../src/logging/index.js";
 import type { EmbeddingProvider } from "../../../src/providers/index.js";
 import { RepositoryMetadataStoreImpl } from "../../../src/repositories/metadata-store.js";
-import type { RepositoryInfo } from "../../../src/repositories/types.js";
+import type { RepositoryInfo, UpdateHistoryEntry } from "../../../src/repositories/types.js";
 import {
   AUTO_UPDATE_INTERVAL_ENV,
   AutoUpdateService,
@@ -61,6 +61,38 @@ describe("automatic index updates", () => {
   let dataPath: string;
   let store: RepositoryMetadataStoreImpl;
   let coordinator: IncrementalUpdateCoordinator;
+  /** Replaces the embedding step of an update; reset before every test. */
+  let embed: (texts: string[]) => Promise<number[][]>;
+  /** Chunks the vector store reports as deleted per file. */
+  let deletedChunks: number;
+
+  type CoordinatorOptions = ConstructorParameters<typeof IncrementalUpdateCoordinator>[3] & {
+    gitBlockTimeoutMs?: number;
+  };
+
+  function createCoordinator(options: CoordinatorOptions = {}): IncrementalUpdateCoordinator {
+    const embeddings = {
+      providerId: "fake",
+      modelId: "fake",
+      dimensions: 2,
+      generateEmbeddings: (texts: string[]) => embed(texts),
+    } as unknown as EmbeddingProvider;
+    const storage = {
+      upsertDocuments,
+      deleteDocumentsByFilePrefix: async () => deletedChunks,
+    } as unknown as ChromaStorageClient;
+    return new IncrementalUpdateCoordinator(
+      {} as GitHubClient,
+      store,
+      new IncrementalUpdatePipeline(
+        new FileChunker(),
+        embeddings,
+        storage,
+        getComponentLogger("test")
+      ),
+      options
+    );
+  }
   const processChanges = spyOn(IncrementalUpdatePipeline.prototype, "processChanges");
   const upsertDocuments = mock(async () => {});
 
@@ -205,26 +237,9 @@ describe("automatic index updates", () => {
     processChanges.mockClear();
     upsertDocuments.mockClear();
 
-    const embeddings = {
-      providerId: "fake",
-      modelId: "fake",
-      dimensions: 2,
-      generateEmbeddings: async (texts: string[]) => texts.map(() => [0.1, 0.2]),
-    } as unknown as EmbeddingProvider;
-    const storage = {
-      upsertDocuments,
-      deleteDocumentsByFilePrefix: async () => 0,
-    } as unknown as ChromaStorageClient;
-    coordinator = new IncrementalUpdateCoordinator(
-      {} as GitHubClient,
-      store,
-      new IncrementalUpdatePipeline(
-        new FileChunker(),
-        embeddings,
-        storage,
-        getComponentLogger("test")
-      )
-    );
+    embed = async (texts) => texts.map(() => [0.1, 0.2]);
+    deletedChunks = 0;
+    coordinator = createCoordinator();
   });
 
   afterEach(async () => {
@@ -537,6 +552,128 @@ describe("automatic index updates", () => {
     });
   });
 
+  describe("unattended updates", () => {
+    it("recovers from an outage with one history entry for all retries", async () => {
+      const repo = await register("app");
+      const earlier: UpdateHistoryEntry[] = ["2", "1"].map((day) => ({
+        timestamp: `2026-01-0${day}T00:00:00.000Z`,
+        previousCommit: "0".repeat(40),
+        newCommit: repo.lastIndexedCommitSha ?? "",
+        filesAdded: 1,
+        filesModified: 0,
+        filesDeleted: 0,
+        chunksUpserted: 1,
+        chunksDeleted: 0,
+        durationMs: 1,
+        errorCount: 0,
+        status: "success",
+      }));
+      await store.updateRepository({ ...repo, updateHistory: earlier });
+      const pushed = await pushCommit("app", "second.ts");
+      const working = embed;
+
+      embed = () => Promise.reject(new Error("provider down"));
+      for (let check = 0; check < 3; check++) {
+        expect((await service().checkAll()).repositories["app"]?.outcome).toBe("failed");
+      }
+      const held = await store.getRepository("app");
+      expect(held?.lastIndexedCommitSha).toBe(repo.lastIndexedCommitSha);
+      expect(held?.updateHistory?.map((entry) => entry.status)).toEqual([
+        "incomplete",
+        "success",
+        "success",
+      ]);
+      expect(held?.updateHistory?.slice(1)).toEqual(earlier);
+
+      embed = working;
+      expect((await service().checkAll()).repositories["app"]?.outcome).toBe("updated");
+      const recovered = await store.getRepository("app");
+      expect(recovered?.lastIndexedCommitSha).toBe(pushed);
+      expect(recovered?.fileCount).toBe(2);
+      expect(recovered?.updateHistory).toHaveLength(4);
+    });
+
+    it("does not let counts that are too low block an update", async () => {
+      const repo = await register("app");
+      // Counts below the real ones, as repeated retries left them before
+      await store.updateRepository({ ...repo, fileCount: 0, chunkCount: 0 });
+      deletedChunks = 3;
+      const author = join(root, "app-author");
+      git(author, "rm", "first.ts");
+      git(author, "commit", "-m", "remove first.ts");
+      git(author, "push", "origin", "main");
+
+      expect((await service().checkAll()).repositories["app"]).toMatchObject({
+        outcome: "updated",
+      });
+      expect(await store.getRepository("app")).toMatchObject({
+        fileCount: 0,
+        chunkCount: 0,
+        lastIndexedCommitSha: git(author, "rev-parse", "HEAD"),
+      });
+    });
+
+    it("does not bring back a repository that is removed during its update", async () => {
+      await register("app");
+      await pushCommit("app", "second.ts");
+      const working = embed;
+      embed = async (texts) => {
+        await store.removeRepository("app");
+        return working(texts);
+      };
+      await service().checkAll();
+      expect(upsertDocuments).toHaveBeenCalledTimes(1);
+      expect(await store.getRepository("app")).toBeNull();
+    });
+
+    it("fetches with the configured token, not the one stored in the clone", async () => {
+      const repo = await register("app");
+      const remote = await privateRemote(repo.lastIndexedCommitSha);
+      try {
+        const stored = new URL(remote.url);
+        stored.username = "old-token";
+        git(repo.localPath, "remote", "set-url", "origin", stored.href);
+        await store.updateRepository({ ...repo, url: remote.url });
+
+        await createCoordinator({ gitPat: "new-token" }).updateRepository("app");
+
+        const requests = remote.requests.join("\n");
+        expect(requests).toContain("new-token:");
+        expect(requests).not.toContain("old-token");
+      } finally {
+        remote.stop();
+      }
+    });
+
+    it("gives up on a remote that stops answering and releases the repository", async () => {
+      const repo = await register("app");
+      const sockets = new Set<Socket>();
+      const server = createTcpServer((socket) => {
+        sockets.add(socket.on("error", () => {}));
+      });
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const { port } = server.address() as AddressInfo;
+      const url = `http://127.0.0.1:${port}/o/r.git`;
+      git(repo.localPath, "remote", "set-url", "origin", url);
+      await store.updateRepository({ ...repo, url });
+
+      const update = createCoordinator({ gitBlockTimeoutMs: 1_000 }).updateRepository("app");
+      try {
+        const ended = await Promise.race([
+          update.then(() => true),
+          Bun.sleep(20_000).then(() => false),
+        ]);
+        expect(sockets.size).toBeGreaterThan(0);
+        expect(ended).toBe(true);
+        expect((await store.getRepository("app"))?.updateInProgress).toBe(false);
+      } finally {
+        for (const socket of sockets) socket.destroy();
+        server.close();
+        await update;
+      }
+    });
+  });
+
   describe("local-git checkouts", () => {
     /** Everything a pull, fetch or branch switch would change. */
     function checkoutState(dir: string): string {
@@ -560,6 +697,31 @@ describe("automatic index updates", () => {
       expect(await indexedCommit("app")).toBe(local);
       expect(processChanges).toHaveBeenCalledTimes(1);
       expect(checkoutState(repo.localPath)).toBe(before);
+    });
+
+    it("does not download missing contents into a partial clone", async () => {
+      const repo = await register("app", "local-git");
+      const author = join(root, "app-author");
+      git(author, "mv", "first.ts", "renamed.ts");
+      const head = await commit(author, "renamed.ts");
+      git(author, "push", "origin", "main");
+      const bare = join(root, "app.git");
+      git(bare, "config", "uploadpack.allowFilter", "true");
+      git(bare, "config", "uploadpack.allowAnySHA1InWant", "true");
+      const partial = join(root, "app-partial");
+      git(root, "clone", "--filter=blob:none", pathToFileURL(bare).href, partial);
+      await store.updateRepository({ ...repo, url: partial, localPath: partial });
+      const before = checkoutState(partial);
+
+      const status = await service().checkAll();
+
+      expect(status.repositories["app"]?.outcome).toBe("updated");
+      expect(await indexedCommit("app")).toBe(head);
+      expect(processChanges.mock.calls[0]?.[0]).toEqual([
+        { path: "first.ts", status: "deleted" },
+        { path: "renamed.ts", status: "added" },
+      ]);
+      expect(checkoutState(partial)).toBe(before);
     });
 
     it("does not update when HEAD is unchanged, and does not contact the remote", async () => {
