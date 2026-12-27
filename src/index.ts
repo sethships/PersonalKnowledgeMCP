@@ -64,6 +64,7 @@ import { LocalFolderRepoWatchManager } from "./services/local-folder-repo-watch-
 import { ListWatchedFoldersServiceImpl } from "./services/list-watched-folders-service.js";
 import { DocumentTypeDetector } from "./documents/DocumentTypeDetector.js";
 import { DocumentChunker } from "./documents/DocumentChunker.js";
+import { parseNonNegativeIntEnv } from "./utils/env.js";
 
 // Initialize logger at application startup
 initializeLogger({
@@ -502,6 +503,8 @@ async function main(): Promise<void> {
       const fileScanner = new FileScanner();
       const completenessChecker = new IndexCompletenessChecker(fileScanner);
 
+      const updateHistoryLimit = parseNonNegativeIntEnv("UPDATE_HISTORY_LIMIT", 20);
+
       // Create coordinator. Pass the resolved PAT (and any generic git token)
       // so updateLocalClone refreshes the authenticated origin URL before
       // pulling, surviving PAT rotation even when the clone has a stale
@@ -510,7 +513,13 @@ async function main(): Promise<void> {
         githubClient,
         repositoryService,
         updatePipeline,
-        { completenessChecker, githubPat, gitPat: Bun.env["GIT_PAT"] }
+        {
+          changeFileThreshold: parseNonNegativeIntEnv("CHANGE_FILE_THRESHOLD", 500),
+          updateHistoryLimit,
+          completenessChecker,
+          githubPat,
+          gitPat: Bun.env["GIT_PAT"],
+        }
       );
 
       // Local-folder coordinator shares the metadata service + pipeline, so
@@ -523,7 +532,7 @@ async function main(): Promise<void> {
         updatePipeline,
         undefined,
         undefined,
-        {},
+        { updateHistoryLimit },
         localFolderWatchManager
       );
 

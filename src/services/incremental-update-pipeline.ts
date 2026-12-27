@@ -253,7 +253,7 @@ export class IncrementalUpdatePipeline {
       };
     }
 
-    // Create ignorer instance once for all files in this batch
+    // Ignorer for the eligibility statistics below
     const ig = ignore().add(options.excludePatterns);
 
     // Warn if falling back to default extensions (indicates stale metadata)
@@ -270,8 +270,10 @@ export class IncrementalUpdatePipeline {
     }
 
     // Filter changes by extension and exclusion patterns
-    const filteredChanges = changes.filter((change) =>
-      this.shouldProcessFile(change.path, options.includeExtensions, ig)
+    const filteredChanges = IncrementalUpdatePipeline.selectProcessableChanges(
+      changes,
+      options.includeExtensions,
+      options.excludePatterns
     );
 
     // Calculate filter statistics for observability
@@ -581,6 +583,37 @@ export class IncrementalUpdatePipeline {
   }
 
   /**
+   * Select the changes that `processChanges` would process.
+   *
+   * Every status is matched on `change.path`, so a deletion of an indexable file is
+   * selected. A rename out of the indexable set (new path skipped, old path
+   * indexable) is returned as a deletion of the old path. Each change yields at
+   * most one entry, so the count equals the number of changes processed.
+   * Static so the coordinator can apply the same filter to its change limit.
+   *
+   * @param changes - Raw list of file changes
+   * @param includeExtensions - Extensions to include (empty array falls back to defaults)
+   * @param excludePatterns - Exclusion patterns (gitignore syntax)
+   * @returns The changes that would be processed, in order
+   */
+  static selectProcessableChanges(
+    changes: FileChange[],
+    includeExtensions: string[],
+    excludePatterns: string[]
+  ): FileChange[] {
+    const ig = ignore().add(excludePatterns);
+    const isIndexable = (path: string): boolean =>
+      IncrementalUpdatePipeline.shouldProcessFile(path, includeExtensions, ig);
+    return changes.flatMap((change): FileChange[] => {
+      if (isIndexable(change.path)) return [change];
+      if (change.status === "renamed" && change.previousPath && isIndexable(change.previousPath)) {
+        return [{ path: change.previousPath, status: "deleted" }];
+      }
+      return [];
+    });
+  }
+
+  /**
    * Check if a file should be processed based on extension and exclusion patterns.
    *
    * When includeExtensions is empty (common for repositories indexed before
@@ -592,7 +625,7 @@ export class IncrementalUpdatePipeline {
    * @param ig - Pre-configured ignore instance for exclusion pattern matching
    * @returns True if file should be processed
    */
-  private shouldProcessFile(
+  private static shouldProcessFile(
     filePath: string,
     includeExtensions: string[],
     ig: ReturnType<typeof ignore>
@@ -639,7 +672,8 @@ export class IncrementalUpdatePipeline {
    *
    * Handles both ingest and delete operations for the knowledge graph.
    * Graph failures are logged but don't block ChromaDB updates (degraded mode).
-   * Only TypeScript/JavaScript files are processed for graph extraction.
+   * Only files supported by EntityExtractor are ingested here; document files are
+   * ingested in a batch elsewhere, but their deletions are handled here.
    *
    * @param operation - Type of graph operation: 'ingest' or 'delete'
    * @param file - File information with path and optional content
@@ -657,8 +691,10 @@ export class IncrementalUpdatePipeline {
       return;
     }
 
-    // Skip files that aren't supported for entity extraction
-    if (!EntityExtractor.isSupported(file.path)) {
+    // Skip files that aren't supported for entity extraction. Deletions of document
+    // files still go through: `deleteFileData` also removes their Document nodes.
+    const isDocumentDelete = operation === "delete" && this.isDocumentFile(file.path);
+    if (!EntityExtractor.isSupported(file.path) && !isDocumentDelete) {
       graphStats.graphFilesSkipped++;
       return;
     }
@@ -1201,6 +1237,7 @@ export class IncrementalUpdatePipeline {
         errors.push({
           path: `(embedding batch ${batchIndex}/${batchCount})`,
           error: `${errorMessage} (${batch.length} chunks across ${affectedFiles.length} files lost)`,
+          affectedFiles,
         });
         logger.error(
           {

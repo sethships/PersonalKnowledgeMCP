@@ -26,7 +26,7 @@ import type {
   RepositoryInfo,
   UpdateHistoryEntry,
 } from "../repositories/types.js";
-import type { IncrementalUpdatePipeline } from "./incremental-update-pipeline.js";
+import { IncrementalUpdatePipeline } from "./incremental-update-pipeline.js";
 import { addHistoryEntry } from "../repositories/metadata-store.js";
 import { GitHubNotFoundError } from "./github-client-errors.js";
 import { isStaleUpdateLock, formatElapsedTime } from "./interrupted-update-detector.js";
@@ -77,17 +77,17 @@ import {
  *   if (error instanceof ForcePushDetectedError) {
  *     console.log("Force push detected - trigger full re-index");
  *   } else if (error instanceof ChangeThresholdExceededError) {
- *     console.log("Too many changes - trigger full re-index");
+ *     console.log("Too many changes - raise the limit or trigger full re-index");
  *   }
  * }
  * ```
  */
 export class IncrementalUpdateCoordinator {
   /**
-   * Maximum number of changed files before triggering full re-index.
+   * Maximum number of changed files an incremental update accepts.
    *
-   * When more than this many files change, full re-indexing is more
-   * efficient than incremental updates.
+   * Counts only files the pipeline would process. Above this limit the update
+   * is refused, because full re-indexing is typically more efficient.
    *
    * @default 500
    */
@@ -204,7 +204,7 @@ export class IncrementalUpdateCoordinator {
    * 3. Compares with last indexed commit
    * 4. Short-circuits if no changes
    * 5. Detects force push (base commit not found)
-   * 6. Checks change threshold (>500 files)
+   * 6. Checks change threshold (files the pipeline would process, default limit 500)
    * 7. Updates local clone (git pull)
    * 8. Processes changes via pipeline
    * 9. Updates metadata with new commit SHA
@@ -215,7 +215,8 @@ export class IncrementalUpdateCoordinator {
    * @throws {RepositoryNotFoundError} If repository not in metadata store
    * @throws {MissingCommitShaError} If no lastIndexedCommitSha recorded
    * @throws {ForcePushDetectedError} If base commit no longer exists (force push)
-   * @throws {ChangeThresholdExceededError} If changes exceed 500 files
+   * @throws {ChangeThresholdExceededError} If the files the pipeline would process exceed the
+   *   configured limit (default 500)
    * @throws {GitPullError} If local clone update fails
    * @throws {Error} For GitHub API errors, network issues, etc.
    *
@@ -316,6 +317,7 @@ export class IncrementalUpdateCoordinator {
 
       let headCommit: CommitInfo;
       let comparison: CommitComparison;
+      let clonePulled = false;
 
       if (isGitHub && parsedUrl) {
         const { owner, repo: repoName } = parsedUrl;
@@ -413,6 +415,27 @@ export class IncrementalUpdateCoordinator {
           }
           throw error;
         }
+
+        if (comparison.filesTruncated) {
+          // The API list is incomplete. Pull now, so the clone has both commits,
+          // and read the complete list from it (Step 7 is then already done).
+          await this.updateLocalClone(repo.localPath, repo.branch, repo.url!);
+          clonePulled = true;
+          const files = await this.listChangedFilesFromClone(
+            repo.localPath,
+            repo.lastIndexedCommitSha,
+            headCommit.sha
+          );
+          logger.info(
+            {
+              repository: repositoryName,
+              filesFromApi: comparison.files.length,
+              filesChanged: files.length,
+            },
+            "GitHub API change list was truncated - using the local git diff"
+          );
+          comparison = { ...comparison, files, filesTruncated: false };
+        }
       } else {
         // Non-GitHub host or local path — use local git operations for change detection
         const localResult = await this.buildLocalGitComparison(
@@ -469,26 +492,36 @@ export class IncrementalUpdateCoordinator {
         );
       }
 
-      // Step 6: Check change threshold (>500 files triggers full re-index)
-      if (comparison.files.length > this.changeFileThreshold) {
+      // Step 6: Check change threshold. Count only files the pipeline would process,
+      // so skipped files (images, lockfiles, excluded paths) cannot refuse an update.
+      const processableCount = IncrementalUpdatePipeline.selectProcessableChanges(
+        comparison.files,
+        repo.includeExtensions,
+        repo.excludePatterns
+      ).length;
+      if (processableCount > this.changeFileThreshold) {
         logger.warn(
           {
             repository: repositoryName,
-            filesChanged: comparison.files.length,
+            filesChanged: processableCount,
+            totalFilesInDiff: comparison.files.length,
             threshold: this.changeFileThreshold,
           },
           "Change count exceeds threshold"
         );
         throw new ChangeThresholdExceededError(
           repositoryName,
-          comparison.files.length,
+          processableCount,
           this.changeFileThreshold
         );
       }
 
       // Step 7: Update local clone (git pull).
-      // Skipped for local-path repos — the directory is managed by the user, not cloned.
-      if (!isLocalPath(repo.url!)) {
+      // Skipped for local-path repos (the directory is managed by the user, not cloned)
+      // and when a truncated API comparison already required the pull.
+      if (clonePulled) {
+        logger.debug({ repository: repositoryName }, "Local clone already updated");
+      } else if (!isLocalPath(repo.url!)) {
         await this.updateLocalClone(repo.localPath, repo.branch, repo.url!);
         logger.info(
           { repository: repositoryName, localPath: repo.localPath },
@@ -659,11 +692,18 @@ export class IncrementalUpdateCoordinator {
         // Only advance SHA when files were actually processed AND their chunks
         // were stored (or no eligible files existed)
         lastIndexedCommitSha: blockShaAdvancement ? repo.lastIndexedCommitSha : headCommit.sha,
-        lastIncrementalUpdateAt: new Date().toISOString(),
+        // Reported as "last indexed", so it advances only when the index did.
+        // The time of an unsuccessful attempt is kept in updateHistory.
+        lastIncrementalUpdateAt:
+          blockShaAdvancement || historyStatus === "failed"
+            ? repo.lastIncrementalUpdateAt
+            : new Date().toISOString(),
         incrementalUpdateCount: (repo.incrementalUpdateCount || 0) + 1,
-        // Update file and chunk counts based on pipeline results
-        fileCount:
-          repo.fileCount + pipelineResult.stats.filesAdded - pipelineResult.stats.filesDeleted,
+        // Update file and chunk counts based on pipeline results. With the SHA held
+        // back the next run repeats the whole diff, so its files are counted then.
+        fileCount: blockShaAdvancement
+          ? repo.fileCount
+          : repo.fileCount + pipelineResult.stats.filesAdded - pipelineResult.stats.filesDeleted,
         chunkCount:
           repo.chunkCount +
           pipelineResult.stats.chunksUpserted -
@@ -871,6 +911,7 @@ export class IncrementalUpdateCoordinator {
    * clone is fetched first so the local state reflects the remote HEAD.
    *
    * @returns `null` when there are no new changes, otherwise the head commit and comparison.
+   * @throws {GitPullError} If the complete list of changes cannot be determined
    */
   private async buildLocalGitComparison(
     localPath: string,
@@ -889,7 +930,7 @@ export class IncrementalUpdateCoordinator {
       try {
         // Fetch with depth 100: covers most incremental update windows.
         // When the base commit falls outside this depth (e.g., very infrequent updates),
-        // the diff will fail and the catch block below falls back to a full file rescan.
+        // the diff may fail, and the update is then refused.
         await git.fetch(["origin", branch, "--depth", "100"]);
         logger.debug({ localPath, branch }, "Fetched latest from remote for change detection");
       } catch (err) {
@@ -919,28 +960,64 @@ export class IncrementalUpdateCoordinator {
     };
 
     // Get changed files between last indexed commit and new HEAD
-    let diffOutput: string;
+    const files = await this.listChangedFilesFromClone(localPath, lastIndexedCommitSha, headSha);
+
+    // Count commits between base and head (best-effort)
+    let totalCommits = 1;
     try {
-      diffOutput = await git.diff(["--name-status", lastIndexedCommitSha, headSha]);
+      const logBetween = await git.log({ from: lastIndexedCommitSha, to: headSha });
+      totalCommits = logBetween.total;
     } catch {
-      // Base commit not reachable (shallow clone or history rewrite).
-      // List all tracked files and mark them as modified to force a full rescan.
-      logger.warn(
-        { localPath, lastIndexedCommitSha },
-        "Base commit unreachable (shallow clone depth exceeded), falling back to full file rescan"
-      );
-      try {
-        const lsFilesOutput = await git.raw(["ls-files"]);
-        diffOutput = lsFilesOutput
-          .split("\n")
-          .filter((f) => f.trim())
-          .map((f) => `M\t${f.trim()}`)
-          .join("\n");
-      } catch {
-        diffOutput = "";
-      }
+      // ignore
     }
 
+    const comparison: CommitComparison = {
+      baseSha: lastIndexedCommitSha,
+      headSha,
+      totalCommits,
+      files,
+    };
+
+    return { headCommit, comparison };
+  }
+
+  /**
+   * List every file that differs between two commits, using the local clone.
+   *
+   * There is no fallback: an incomplete list would advance the indexed commit
+   * past changes that were never processed, so any failure refuses the update.
+   *
+   * @throws {GitPullError} If the clone cannot produce the diff
+   */
+  private async listChangedFilesFromClone(
+    localPath: string,
+    baseSha: string,
+    headSha: string
+  ): Promise<FileChange[]> {
+    try {
+      // quotePath=false keeps non-ASCII paths readable instead of quoted and escaped
+      const diffOutput = await this.createGit(localPath).raw([
+        "-c",
+        "core.quotePath=false",
+        "diff",
+        "--name-status",
+        "--find-renames",
+        baseSha,
+        headSha,
+      ]);
+      return this.parseNameStatus(diffOutput);
+    } catch (error) {
+      const message = error instanceof Error ? error.message.trim() : String(error);
+      throw new GitPullError(
+        localPath,
+        `could not list all files changed since the last indexed commit (${message}). ` +
+          `Retry, or run a full re-index with 'pk-mcp update <repo> --force'`
+      );
+    }
+  }
+
+  /** Parse `git diff --name-status` output into file changes. */
+  private parseNameStatus(diffOutput: string): FileChange[] {
     const files: FileChange[] = [];
     for (const line of diffOutput.split("\n")) {
       const trimmed = line.trim();
@@ -966,24 +1043,7 @@ export class IncrementalUpdateCoordinator {
         files.push({ path: parts[1], status: status as "added" | "modified" | "deleted" });
       }
     }
-
-    // Count commits between base and head (best-effort)
-    let totalCommits = 1;
-    try {
-      const logBetween = await git.log({ from: lastIndexedCommitSha, to: headSha });
-      totalCommits = logBetween.total;
-    } catch {
-      // ignore
-    }
-
-    const comparison: CommitComparison = {
-      baseSha: lastIndexedCommitSha,
-      headSha,
-      totalCommits,
-      files,
-    };
-
-    return { headCommit, comparison };
+    return files;
   }
 
   /**

@@ -43,6 +43,8 @@ export interface CommitComparison {
   totalCommits: number;
   /** List of file changes */
   files: FileChange[];
+  /** True when the GitHub API file cap was reached, so `files` may be incomplete */
+  filesTruncated?: boolean;
 }
 
 /**

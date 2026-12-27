@@ -407,6 +407,12 @@ export interface UpdateStats {
  */
 export interface FileProcessingError {
   /**
+   * Files with chunks lost to this error, when it is not about the single file
+   * in `path` (a failed embedding batch can span many files).
+   */
+  affectedFiles?: string[];
+
+  /**
    * Path to the file that failed processing.
    *
    * Relative to repository root, matches FileChange.path

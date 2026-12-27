@@ -332,7 +332,7 @@ jobs:
 
 - Check network connectivity to MCP service
 - Verify ChromaDB is running and accessible
-- Review file count - large changes (>500 files) trigger full reindex
+- Review file count - changes with more than 500 indexable files are refused (raise `CHANGE_FILE_THRESHOLD`, or run a full reindex)
 
 ### Authentication Failures
 

@@ -379,7 +379,8 @@ docker compose --profile default up -d     # Single instance (backwards compatib
 
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
-| `UPDATE_HISTORY_LIMIT` | No | `20` | Maximum update history entries per repository |
+| `UPDATE_HISTORY_LIMIT` | No | `20` | Maximum update history entries per repository. The MCP server reads it at startup, so restart the server after a change |
+| `CHANGE_FILE_THRESHOLD` | No | `500` | Maximum number of changed files an incremental update accepts. Counts only files the update would process (indexable extensions, not excluded, deletions included). Above the limit the update is refused, because a full re-index is typically more efficient. `0` refuses any update with changes to process. Applies to git repositories only; `local-folder` sources have no limit. The MCP server reads it at startup, so restart the server after a change; if the value is not a number or is negative, CLI commands stop with an error, while the server still starts but its update tool returns that error. To raise it for one run, see [Troubleshooting](troubleshooting.md#error-change-count-exceeds-threshold). |
 | `UPDATE_STALE_LOCK_MS` | No | `3600000` | Lease for the `updateInProgress` lock. A lock older than this is treated as abandoned (hard kill, hung run) and reclaimed by the next update. Non-numeric or non-positive values fall back to the default. Raise it if legitimate updates on a large repository run longer than one hour. |
 
 ---

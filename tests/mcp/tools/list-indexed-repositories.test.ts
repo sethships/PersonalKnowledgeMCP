@@ -279,6 +279,30 @@ describe("createListRepositoriesHandler", () => {
       expect(response.repositories[0]!.last_indexed).toBe(timestamp);
     });
 
+    it.each([
+      ["incremental update is later", "2025-02-01T08:00:00.000Z", "2025-02-01T08:00:00.000Z"],
+      ["full index is later", "2025-01-01T08:00:00.000Z", "2025-01-15T10:30:00.000Z"],
+      [
+        "later only once offsets are applied",
+        "2025-01-15T09:00:00-05:00",
+        "2025-01-15T09:00:00-05:00",
+      ],
+      ["no incremental update", undefined, "2025-01-15T10:30:00.000Z"],
+      ["incremental timestamp is unparsable", "not-a-date", "2025-01-15T10:30:00.000Z"],
+    ])(
+      "should report the later of full index and incremental update: %s (#605)",
+      async (_case, lastIncrementalUpdateAt, expected) => {
+        // lastIndexedAt is 2025-01-15T10:30:00.000Z
+        const repo = createMockRepo("test-repo", 10, 50, { lastIncrementalUpdateAt });
+        mockRepositoryService.listRepositories = mock(async () => [repo]);
+
+        const result = await createListRepositoriesHandler(mockRepositoryService)({});
+
+        const parsed = parseResponse(getTextContent(result.content));
+        expect(parsed.repositories[0]?.last_indexed).toBe(expected);
+      }
+    );
+
     it("should map camelCase to snake_case correctly", async () => {
       // Given: Repository with all fields
       const mockRepo = createMockRepo("test-repo", 100, 300);

@@ -346,6 +346,7 @@ describe("MCP Error Mapping", () => {
         expect(mcpError.message).toContain("650");
         expect(mcpError.message).toContain("500");
         expect(mcpError.message).toContain("big-repo");
+        expect(mcpError.message).toContain("CHANGE_FILE_THRESHOLD");
       });
 
       it("should map MissingCommitShaError with repository name", () => {

@@ -7,12 +7,17 @@
 /* eslint-disable @typescript-eslint/unbound-method */
 
 import { describe, it, expect, beforeEach, afterEach, mock } from "bun:test";
+import { mkdtemp, mkdir, rm, unlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import simpleGit from "simple-git";
 import { IncrementalUpdateCoordinator } from "../../src/services/incremental-update-coordinator.js";
 import { initializeLogger, resetLogger } from "../../src/logging/index.js";
 import type {
   GitHubClient,
   CommitInfo,
   CommitComparison,
+  FileChange,
 } from "../../src/services/github-client-types.js";
 import type { RepositoryMetadataService, RepositoryInfo } from "../../src/repositories/types.js";
 import type { IncrementalUpdatePipeline } from "../../src/services/incremental-update-pipeline.js";
@@ -537,6 +542,205 @@ describe("IncrementalUpdateCoordinator", () => {
       await expect(customCoordinator.updateRepository("test-repo")).rejects.toThrow(
         ChangeThresholdExceededError
       );
+    });
+
+    describe("change file threshold counts only processable files (#605)", () => {
+      const threshold = 3;
+
+      /** Run an update over `files` with a limit of `threshold`. */
+      async function runWithChanges(files: FileChange[]): Promise<unknown> {
+        mockGitHubClient.compareCommits = mock(async () => ({ ...comparison, files }));
+        const limited = new IncrementalUpdateCoordinator(
+          mockGitHubClient,
+          mockRepositoryService,
+          mockUpdatePipeline,
+          { changeFileThreshold: threshold, customGitPull: mock(async () => {}) }
+        );
+        return limited.updateRepository("test-repo").catch((error: unknown) => error);
+      }
+
+      it("should not count files the pipeline would skip", async () => {
+        const files: FileChange[] = [
+          // At the limit: three indexable changes
+          { path: "src/a.ts", status: "added" },
+          { path: "src/b.ts", status: "modified" },
+          { path: "src/c.ts", status: "deleted" },
+          // Not indexable: extension not included, excluded path, rename between skipped names
+          { path: "assets/logo.png", status: "added" },
+          { path: "bun.lock", status: "modified" },
+          { path: "assets/old.png", status: "deleted" },
+          { path: "dist/bundle.js", status: "added" },
+          { path: "src/d.bak", status: "renamed", previousPath: "src/d.old" },
+        ];
+
+        expect(await runWithChanges(files)).toMatchObject({ status: "updated" });
+        // The full diff still reaches the pipeline, which owns filtering and filter stats
+        expect(mockUpdatePipeline.processChanges).toHaveBeenCalledWith(files, expect.anything());
+      });
+
+      it("should count deletions and renames of indexable files and explain the refusal", async () => {
+        const error = await runWithChanges([
+          { path: "src/a.ts", status: "added" },
+          { path: "src/b.ts", status: "modified" },
+          { path: "src/c.ts", status: "deleted" },
+          { path: "src/d.ts", status: "renamed", previousPath: "src/old-d.ts" },
+          // Leaves the indexed set, so it is a deletion for the index
+          { path: "src/e.bak", status: "renamed", previousPath: "src/e.ts" },
+          { path: "assets/logo.png", status: "added" },
+        ]);
+
+        expect(error).toBeInstanceOf(ChangeThresholdExceededError);
+        const { changeCount, message } = error as ChangeThresholdExceededError;
+        expect(changeCount).toBe(5);
+        expect(message).toContain("(5)");
+        expect(message).toContain("(3)");
+        expect(message).toContain("CHANGE_FILE_THRESHOLD");
+        expect(mockUpdatePipeline.processChanges).not.toHaveBeenCalled();
+      });
+
+      it("should fall back to default extensions when the repository has none recorded", async () => {
+        seedRepository({ ...testRepo, includeExtensions: [] });
+
+        const error = await runWithChanges([
+          { path: "a.ts", status: "added" },
+          { path: "b.py", status: "added" },
+          { path: "c.md", status: "added" },
+          { path: "d.go", status: "added" },
+          { path: "logo.png", status: "added" },
+        ]);
+
+        expect(error).toBeInstanceOf(ChangeThresholdExceededError);
+        expect((error as ChangeThresholdExceededError).changeCount).toBe(4);
+      });
+    });
+
+    describe("change list read from the local clone (#605)", () => {
+      let cloneDir: string;
+      let baseSha: string;
+      let headSha: string;
+      let gitPull: ReturnType<typeof mock>;
+
+      /** Everything that differs between the two commits in the local clone. */
+      const allChanges: FileChange[] = [
+        { path: "src/caf\u00e9.ts", status: "added" },
+        { path: "src/gone.ts", status: "deleted" },
+        { path: "src/keep.ts", status: "modified" },
+        { path: "src/new-name.ts", status: "renamed", previousPath: "src/old-name.ts" },
+      ];
+
+      beforeEach(async () => {
+        cloneDir = await mkdtemp(join(tmpdir(), "truncated-compare-"));
+        await mkdir(join(cloneDir, "src"));
+        const git = simpleGit(cloneDir);
+        await git.init(["-b", "main"]);
+        await git.addConfig("user.name", "Test");
+        await git.addConfig("user.email", "test@example.invalid");
+        const write = (name: string, content: string): Promise<void> =>
+          writeFile(join(cloneDir, "src", name), content);
+
+        await write("gone.ts", "export const gone = 1;\n");
+        await write("keep.ts", "export const keep = 1;\n");
+        await write("old-name.ts", "export const renamed = 'same content before and after';\n");
+        await git.add(".");
+        await git.commit("base");
+        baseSha = (await git.revparse(["HEAD"])).trim();
+
+        await unlink(join(cloneDir, "src", "gone.ts"));
+        await write("keep.ts", "export const keep = 2;\n");
+        await git.mv("src/old-name.ts", "src/new-name.ts");
+        await write("caf\u00e9.ts", "export const cafe = 1;\n");
+        await git.add(".");
+        await git.commit("head");
+        headSha = (await git.revparse(["HEAD"])).trim();
+
+        gitPull = mock(async () => {});
+        seedRepository({ ...testRepo, localPath: cloneDir, lastIndexedCommitSha: baseSha });
+        mockGitHubClient.getHeadCommit = mock(async () => ({ ...headCommit, sha: headSha }));
+        mockGitHubClient.compareCommits = mock(async () => ({
+          ...comparison,
+          files: [{ path: "src/keep.ts", status: "modified" as const }],
+          filesTruncated: true,
+        }));
+      });
+
+      afterEach(async () => {
+        await rm(cloneDir, { recursive: true, force: true });
+      });
+
+      const createCoordinator = (changeFileThreshold: number): IncrementalUpdateCoordinator =>
+        new IncrementalUpdateCoordinator(
+          mockGitHubClient,
+          mockRepositoryService,
+          mockUpdatePipeline,
+          { changeFileThreshold, customGitPull: gitPull as () => Promise<void> }
+        );
+
+      it("should process the complete local change list and pull only once", async () => {
+        const result = await createCoordinator(4).updateRepository("test-repo");
+
+        expect(result.status).toBe("updated");
+        const calls = (mockUpdatePipeline.processChanges as ReturnType<typeof mock>).mock.calls;
+        const processed = calls[0]?.[0] as FileChange[];
+        expect(processed.toSorted((a, b) => a.path.localeCompare(b.path))).toEqual(
+          allChanges.toSorted((a, b) => a.path.localeCompare(b.path))
+        );
+        expect(gitPull).toHaveBeenCalledTimes(1);
+        expect(repoState?.lastIndexedCommitSha).toBe(headSha);
+      });
+
+      it("should read every change of a local path repository, non-ASCII names included", async () => {
+        seedRepository({
+          ...testRepo,
+          source: "local-git",
+          url: cloneDir,
+          localPath: cloneDir,
+          lastIndexedCommitSha: baseSha,
+        });
+
+        const result = await createCoordinator(4).updateRepository("test-repo");
+
+        expect(result.status).toBe("updated");
+        const calls = (mockUpdatePipeline.processChanges as ReturnType<typeof mock>).mock.calls;
+        const processed = calls[0]?.[0] as FileChange[];
+        expect(processed.toSorted((a, b) => a.path.localeCompare(b.path))).toEqual(
+          allChanges.toSorted((a, b) => a.path.localeCompare(b.path))
+        );
+        expect(gitPull).not.toHaveBeenCalled();
+        expect(repoState?.lastIndexedCommitSha).toBe(headSha);
+      });
+
+      it("should apply the limit to the complete list", async () => {
+        const error = await createCoordinator(3)
+          .updateRepository("test-repo")
+          .catch((e: unknown) => e);
+
+        expect(error).toBeInstanceOf(ChangeThresholdExceededError);
+        expect((error as ChangeThresholdExceededError).changeCount).toBe(4);
+        expect(mockUpdatePipeline.processChanges).not.toHaveBeenCalled();
+      });
+
+      it.each([
+        ["GitHub", testRepo.url],
+        ["local path", undefined],
+      ])("should refuse the update when no full diff is possible: %s", async (_case, url) => {
+        // The last indexed commit is not in the clone
+        const missingSha = "abc123def456abc123def456abc123def456abc1";
+        seedRepository({
+          ...testRepo,
+          url: url ?? cloneDir,
+          localPath: cloneDir,
+          lastIndexedCommitSha: missingSha,
+        });
+
+        const error = await createCoordinator(500)
+          .updateRepository("test-repo")
+          .catch((e: unknown) => e);
+
+        expect(error).toBeInstanceOf(GitPullError);
+        expect((error as GitPullError).message).toContain("--force");
+        expect(mockUpdatePipeline.processChanges).not.toHaveBeenCalled();
+        expect(repoState?.lastIndexedCommitSha).toBe(missingSha);
+      });
     });
 
     it("should handle renamed files in comparison", async () => {
@@ -1307,7 +1511,77 @@ describe("IncrementalUpdateCoordinator", () => {
     });
   });
 
+  describe("lastIncrementalUpdateAt (#605)", () => {
+    // Added, modified, upserted, error count, eligible count
+    it.each([
+      ["eligible files were all filtered out", "incomplete", 0, 0, 0, 0, 3],
+      ["no chunks were stored", "incomplete", 1, 1, 0, 1, 2],
+      ["no file was processed", "failed", 0, 0, 0, 1, 2],
+      ["every processed file had an error", "failed", 0, 1, 1, 2, 1],
+      ["the update succeeded", "updated", 1, 0, 1, 0, 1],
+      ["some files had errors", "updated", 1, 1, 1, 1, 2],
+      ["nothing in the diff is indexable", "updated", 0, 0, 0, 0, 0],
+    ] as const)(
+      "should advance only when the index did: %s",
+      async (_case, status, filesAdded, filesModified, chunksUpserted, errors, eligibleChanges) => {
+        mockUpdatePipeline.processChanges = mock(async () => ({
+          stats: {
+            filesAdded,
+            filesModified,
+            filesDeleted: 0,
+            chunksUpserted,
+            chunksDeleted: 0,
+            durationMs: 1,
+          },
+          errors: Array.from({ length: errors }, (_, i) => ({ path: `f${i}.ts`, error: "boom" })),
+          filterStats: {
+            totalChanges: 3,
+            eligibleChanges,
+            filteredChanges: filesAdded + filesModified,
+            skippedChanges: 0,
+          },
+        }));
+
+        const result = await coordinator.updateRepository("test-repo");
+
+        expect(result.status).toBe(status);
+        const advanced = repoState?.lastIncrementalUpdateAt !== testRepo.lastIncrementalUpdateAt;
+        expect(advanced).toBe(status === "updated");
+      }
+    );
+  });
+
   describe("SHA advancement guard", () => {
+    it("should count files once when a held-back update is retried (#605)", async () => {
+      const run = (chunksUpserted: number, errors: UpdateResult["errors"]): UpdateResult => ({
+        stats: {
+          filesAdded: 5,
+          filesModified: 0,
+          filesDeleted: 2,
+          chunksUpserted,
+          chunksDeleted: 0,
+          durationMs: 1,
+        },
+        errors,
+        filterStats: {
+          totalChanges: 7,
+          eligibleChanges: 7,
+          filteredChanges: 7,
+          skippedChanges: 0,
+        },
+      });
+
+      mockUpdatePipeline.processChanges = mock(async () =>
+        run(0, [{ path: "(embedding batch 1/1)", error: "connection reset" }])
+      );
+      expect((await coordinator.updateRepository("test-repo")).status).toBe("incomplete");
+      expect(repoState?.fileCount).toBe(testRepo.fileCount);
+
+      mockUpdatePipeline.processChanges = mock(async () => run(5, []));
+      expect((await coordinator.updateRepository("test-repo")).status).toBe("updated");
+      expect(repoState?.fileCount).toBe(testRepo.fileCount + 5 - 2);
+    });
+
     it("should NOT advance SHA when eligible files were filtered out", async () => {
       // Pipeline returns 0 processed, 0 errors, but filterStats shows eligible > 0
       mockUpdatePipeline.processChanges = mock(async () => ({
@@ -1632,7 +1906,6 @@ describe("IncrementalUpdateCoordinator", () => {
       logLatest?: { message: string; author_name: string; date: string } | null;
       diffResult?: string;
       diffError?: Error;
-      rawResult?: string;
       logBetweenTotal?: number;
     }) {
       return {
@@ -1658,11 +1931,11 @@ describe("IncrementalUpdateCoordinator", () => {
           // Range lookup: git.log({ from, to })
           return { total: overrides.logBetweenTotal ?? 2, latest: null, all: [], hash: "" };
         }),
-        diff: mock(async (_args: string[]) => {
+        // The only raw command is the name-status diff
+        raw: mock(async (_args: string[]) => {
           if (overrides.diffError) throw overrides.diffError;
           return overrides.diffResult ?? "";
         }),
-        raw: mock(async (_args: string[]) => overrides.rawResult ?? ""),
         pull: mock(async () => ({ summary: { changes: 0, insertions: 0, deletions: 0 } })),
       };
     }
@@ -1741,7 +2014,7 @@ describe("IncrementalUpdateCoordinator", () => {
       expect(customPull.mock.calls.length).toBe(0);
     });
 
-    it("(c) should fall back to ls-files when base commit is unreachable", async () => {
+    it("(c) should refuse the update when the base commit is unreachable (#605)", async () => {
       const gitLabRepo: RepositoryInfo = {
         ...testRepo,
         url: "https://gitlab.com/owner/repo.git",
@@ -1751,7 +2024,6 @@ describe("IncrementalUpdateCoordinator", () => {
 
       const mockGit = makeGitMock({
         diffError: new Error("fatal: unknown object abc123"),
-        rawResult: "src/a.ts\nsrc/b.ts\nsrc/c.ts\n",
       });
       const gitFactory = mock((_path: string) => mockGit);
 
@@ -1767,17 +2039,11 @@ describe("IncrementalUpdateCoordinator", () => {
         }
       );
 
-      const result = await coordinator2.updateRepository("test-repo");
+      const error = await coordinator2.updateRepository("test-repo").catch((e: unknown) => e);
 
-      expect(result.status).toBe("updated");
-      // ls-files fallback: all 3 files treated as modified
-      const pipelineCalls = (mockUpdatePipeline.processChanges as ReturnType<typeof mock>).mock
-        .calls;
-      const changes = pipelineCalls[pipelineCalls.length - 1]?.[0] as
-        | { path: string; status: string }[]
-        | undefined;
-      expect(changes?.length).toBe(3);
-      expect(changes?.every((f) => f.status === "modified")).toBe(true);
+      // A list of the current files would miss deletions, so there is no fallback
+      expect(error).toBeInstanceOf(GitPullError);
+      expect(mockUpdatePipeline.processChanges).not.toHaveBeenCalled();
     });
 
     it("(d) should parse renamed files from diff output", async () => {

@@ -543,17 +543,18 @@ cat logs.json | jq 'select(.errorType == "GitHubRateLimitError")'
    ```
    **Resolution**: Wait until resetAt time, or use authenticated token with higher limit
 
-3. **ChangeThresholdExceededError** - Too many files changed (>500):
+3. **ChangeThresholdExceededError** - Too many files to process (default limit 500):
    ```json
    {
      "level": "warn",
      "operation": "coordinator_update_repository",
      "filesChanged": 750,
+     "totalFilesInDiff": 910,
      "threshold": 500,
      "msg": "Change count exceeds threshold"
    }
    ```
-   **Resolution**: Trigger full re-index for better performance
+   **Resolution**: Trigger a full re-index, or raise `CHANGE_FILE_THRESHOLD` for one run
 
 4. **GitPullError** - Local clone update failed:
    ```json
@@ -751,12 +752,13 @@ LOG_LEVEL=debug bun run dist/index.js
 {
   "level": "warn",
   "filesChanged": 750,
+  "totalFilesInDiff": 910,
   "threshold": 500,
   "msg": "Change count exceeds threshold"
 }
 ```
 
-**Action required**: Use full re-index for better performance.
+**Action required**: Run a full re-index, or raise `CHANGE_FILE_THRESHOLD`.
 
 ### Troubleshooting Checklist
 
@@ -1168,7 +1170,10 @@ bun run cli index <repository-url> --force
 
 **Cause:** Repository history was rewritten (e.g., `git push --force`, rebased branch).
 
-**Solution:** This triggers automatic full re-index. No action needed - the system handles this gracefully.
+**Solution:** The update is refused and the index is left unchanged. Run a full re-index, which resets the local clone to the rewritten branch:
+```bash
+bun run cli update <repository-name> --force
+```
 
 **Prevention:** Avoid force-pushing to indexed branches. If force push is necessary, run `update --force` afterward.
 
@@ -1189,13 +1194,28 @@ bun run cli update <repository-name>
 - Use authenticated requests (set `GITHUB_PAT`) for 5,000 requests/hour vs 60/hour unauthenticated
 - Batch updates with `update-all` instead of many individual updates
 
-### Error: "Change count exceeds threshold (>500 files)"
+### Error: "Change count exceeds threshold"
 
-**Cause:** More than 500 files changed since last index (e.g., major refactoring, initial setup after long gap).
+**Cause:** The update would process more files than the limit (default 500), e.g., after a major refactoring or a long gap. Only files with indexable extensions that are not excluded count, deletions included. The update is refused and the index is left unchanged.
 
-**Solution:** Full re-index is triggered automatically for efficiency. No action needed.
+**Solution:** Run a full re-index, which is typically more efficient for this many changes:
+```bash
+bun run cli update <repository-name> --force
+```
 
-**Note:** This is intentional behavior - incremental updates are less efficient than full re-index for massive changes.
+Or raise the limit for a single run:
+```bash
+# Bash
+CHANGE_FILE_THRESHOLD=1000 bun run cli update <repository-name>
+```
+```powershell
+# PowerShell (remove the variable afterwards so it applies to this run only)
+$env:CHANGE_FILE_THRESHOLD = "1000"
+bun run cli update <repository-name>
+Remove-Item Env:CHANGE_FILE_THRESHOLD
+```
+
+**Note:** The MCP server reads `CHANGE_FILE_THRESHOLD` from its own environment at startup. If `trigger_incremental_update` reports this error, run that one update from the CLI as shown above, or change the value for the server and restart it.
 
 ### Error: "Git pull failed" or Local Clone Issues
 
@@ -1280,9 +1300,9 @@ bun run cli update <repository-name> --force
 | Error | Quick Fix Command |
 |-------|-------------------|
 | Missing lastIndexedCommitSha | `bun run cli index <url> --force` |
-| Force push detected | Automatic - no action needed |
+| Force push detected | `bun run cli update <name> --force` |
 | Rate limit exceeded | Wait for reset, ensure `GITHUB_PAT` is set |
-| >500 files changed | Automatic full re-index |
+| Change count exceeds threshold | `bun run cli update <name> --force`, or raise `CHANGE_FILE_THRESHOLD` for one run |
 | Git pull failed | `bun run cli remove <name> --force --delete-files && bun run cli index <url>` |
 | Repository not found | `bun run cli status` to verify name |
 | Stale search results | `bun run cli update <name> --force` |

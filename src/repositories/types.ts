@@ -263,8 +263,9 @@ export interface RepositoryInfo {
    * ISO 8601 timestamp of the last incremental update
    *
    * Records when the most recent incremental (not full) indexing
-   * operation completed. Null/undefined for repositories that have
-   * only had full indexes.
+   * operation brought the index forward. Runs that failed or stored nothing
+   * do not change it; see `updateHistory` for those. Null/undefined for
+   * repositories without a successful incremental update since the last full index.
    *
    * @example "2024-12-14T10:30:00.000Z"
    */
@@ -717,6 +718,27 @@ export interface RepositoryMetadataService {
    * ```
    */
   removeRepository(name: string): Promise<void>;
+}
+
+/**
+ * Get the time a repository's index was last brought up to date
+ *
+ * Returns the later of the last full index and the last incremental update,
+ * compared as dates. A missing or unparsable incremental timestamp is ignored.
+ *
+ * @param repo - Repository metadata
+ * @returns The later timestamp, exactly as stored
+ */
+export function getLastIndexedTimestamp(
+  repo: Pick<RepositoryInfo, "lastIndexedAt" | "lastIncrementalUpdateAt">
+): string {
+  const { lastIndexedAt, lastIncrementalUpdateAt } = repo;
+  if (!lastIncrementalUpdateAt || Number.isNaN(Date.parse(lastIncrementalUpdateAt))) {
+    return lastIndexedAt;
+  }
+  return Date.parse(lastIndexedAt) >= Date.parse(lastIncrementalUpdateAt)
+    ? lastIndexedAt
+    : lastIncrementalUpdateAt;
 }
 
 /**

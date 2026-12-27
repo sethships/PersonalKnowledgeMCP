@@ -44,39 +44,7 @@ import { WatchedFolderStoreImpl } from "../../services/watched-folder-store.js";
 import type { WatchedFolderStoreService } from "../../services/watched-folder-store.js";
 import { FileManifestStoreImpl } from "../../services/file-manifest-store.js";
 import { pruneOrphanManifests } from "../../services/orphan-manifest-reaper.js";
-
-/**
- * Parse integer from environment variable with validation
- *
- * @param key - Environment variable name
- * @param defaultValue - Default value if not set
- * @returns Parsed integer value
- * @throws {Error} If value is not a valid number
- */
-function parseIntEnv(key: string, defaultValue: number): number {
-  const value = Bun.env[key];
-  if (!value) return defaultValue;
-  const parsed = parseInt(value, 10);
-  if (isNaN(parsed)) {
-    throw new Error(`Invalid value for ${key}: expected a number, got '${value}'`);
-  }
-  return parsed;
-}
-/**
- * Parse non-negative integer from environment variable with validation
- *
- * @param key - Environment variable name
- * @param defaultValue - Default value if not set
- * @returns Parsed non-negative integer value
- * @throws {Error} If value is not a valid number or is negative
- */
-function parseNonNegativeIntEnv(key: string, defaultValue: number): number {
-  const value = parseIntEnv(key, defaultValue);
-  if (value < 0) {
-    throw new Error(`Invalid value for ${key}: expected a non-negative number, got '${value}'`);
-  }
-  return value;
-}
+import { parseIntEnv, parseNonNegativeIntEnv } from "../../utils/env.js";
 
 /**
  * Options for dependency initialization
