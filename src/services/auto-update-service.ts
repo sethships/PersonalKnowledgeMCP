@@ -70,8 +70,11 @@ export interface AutoUpdateStatus {
 /** Dependencies of {@link AutoUpdateService}. */
 export interface AutoUpdateServiceOptions {
   repositoryService: Pick<RepositoryMetadataService, "listRepositories" | "getRepository">;
-  /** Runs the normal incremental update for one repository. */
-  update: (repositoryName: string) => Promise<CoordinatorResult>;
+  /**
+   * Runs the normal incremental update for one repository. `branch` is the branch
+   * chosen for automatic updates, undefined without a choice.
+   */
+  update: (repositoryName: string, branch?: string) => Promise<CoordinatorResult>;
   dataPath: string;
   intervalMinutes: number;
   credentials?: GitAuthUrlOptions;
@@ -83,7 +86,7 @@ export interface AutoUpdateServiceOptions {
   sleep?: (ms: number, signal: AbortSignal) => Promise<unknown>;
 }
 
-type CheckResult = Pick<AutoUpdateRepositoryStatus, "outcome" | "detail">;
+type CheckResult = Omit<AutoUpdateRepositoryStatus, "checkedAt">;
 
 /**
  * Parse the check period.
@@ -229,6 +232,17 @@ async function remoteTip(git: SimpleGit, remote: string, branch: string): Promis
   return sha;
 }
 
+/** Branch a symbolic ref points at, or undefined if the ref is missing or not symbolic. */
+async function symbolicBranch(
+  git: SimpleGit,
+  ref: string,
+  prefix: string
+): Promise<string | undefined> {
+  // --quiet: a detached HEAD or a missing ref is an answer here, not an error
+  const target = (await git.raw(["symbolic-ref", "--quiet", ref])).trim();
+  return target.startsWith(prefix) ? target.slice(prefix.length) : undefined;
+}
+
 /** Checks every repository once per period and updates those that moved. */
 export class AutoUpdateService {
   private readonly now: () => number;
@@ -321,6 +335,7 @@ export class AutoUpdateService {
   }
 
   private async checkRepository(name: string): Promise<CheckResult> {
+    let branch: string | undefined;
     try {
       // Read again: earlier repositories in this check may have taken a while
       const repo = await this.options.repositoryService.getRepository(name);
@@ -344,39 +359,62 @@ export class AutoUpdateService {
       if (repo.source === "local-folder" || !repo.url) {
         return { outcome: "skipped", detail: "Folder without git history: nothing to compare" };
       }
+      branch = repo.autoUpdateBranch;
       // The path test also covers entries written before `source` existed
-      return repo.source === "local-git" || isLocalPath(repo.url)
-        ? await this.checkCheckout(repo)
-        : await this.checkRemote(repo, repo.url);
+      if (repo.source === "local-git" || isLocalPath(repo.url)) {
+        return await this.checkCheckout(repo);
+      }
+      branch ??= repo.branch;
+      return { ...(await this.checkRemote(repo, repo.url, branch)), branch };
     } catch (error) {
       if (error instanceof ConcurrentUpdateError) {
         return { outcome: "skipped", detail: `Update in progress since ${error.updateStartedAt}` };
       }
-      return { outcome: "failed", detail: errorText(error) };
+      return { outcome: "failed", detail: errorText(error), ...(branch && { branch }) };
     }
   }
 
-  /** Repository cloned by this tool: compare with the remote branch. */
-  private async checkRemote(repo: RepositoryInfo, url: string): Promise<CheckResult> {
+  /** Repository cloned by this tool: compare with the followed branch on the remote. */
+  private async checkRemote(
+    repo: RepositoryInfo,
+    url: string,
+    branch: string
+  ): Promise<CheckResult> {
     const env = credentialEnv(url, this.options.credentials ?? {}, await backgroundGit().version());
-    const tip = await remoteTip(backgroundGit(undefined, env), url, repo.branch);
+    const tip = await remoteTip(backgroundGit(undefined, env), url, branch);
     return this.updateTo(repo, tip);
   }
 
   /**
-   * Checkout owned by the user: index whatever its HEAD is. The comparison is
-   * local and read-only; the remote is not contacted.
+   * Checkout owned by the user: index its HEAD while it is on the followed branch.
+   * Without a choice that is the default branch: the one origin/HEAD points at, or
+   * main or master. Only reads; the remote is not contacted.
    */
   private async checkCheckout(repo: RepositoryInfo): Promise<CheckResult> {
-    const head = await backgroundGit(repo.localPath).revparse(["HEAD"]);
-    return this.updateTo(repo, head.trim());
+    const git = backgroundGit(repo.localPath);
+    const current = await symbolicBranch(git, "HEAD", "refs/heads/");
+    const followed =
+      repo.autoUpdateBranch ??
+      (await symbolicBranch(git, "refs/remotes/origin/HEAD", "refs/remotes/origin/"));
+    const allowed = followed ? [followed] : ["main", "master"];
+    if (!current || !allowed.includes(current)) {
+      return {
+        outcome: "skipped",
+        detail:
+          `The checkout is on ${current ? `'${current}'` : "a detached HEAD"}. ` +
+          `Automatic updates follow ${allowed.map((name) => `'${name}'`).join(" or ")}`,
+        ...(followed && { branch: followed }),
+      };
+    }
+    const head = await git.revparse(["HEAD"]);
+    return { ...(await this.updateTo(repo, head.trim())), branch: current };
   }
 
   /** Run the normal incremental update if the index is not at `commit` yet. */
   private async updateTo(repo: RepositoryInfo, commit: string): Promise<CheckResult> {
     if (repo.lastIndexedCommitSha === commit) return { outcome: "current" };
 
-    const result = await this.options.update(repo.name);
+    const result = await this.options.update(repo.name, repo.autoUpdateBranch);
     const errors = [
       ...describeErrors("file", result.errors),
       ...describeErrors("graph", result.stats.graph?.graphErrors ?? []),

@@ -219,7 +219,7 @@ describe("automatic index updates", () => {
   function service(overrides: Partial<AutoUpdateServiceOptions> = {}): AutoUpdateService {
     return new AutoUpdateService({
       repositoryService: store,
-      update: (name) => coordinator.updateRepository(name),
+      update: (name, branch) => coordinator.updateRepository(name, { branch }),
       dataPath,
       intervalMinutes: 5,
       ...overrides,
@@ -1162,6 +1162,31 @@ describe("automatic index updates", () => {
         })
       ).rejects.toThrow("stop here");
       expect(seen).toEqual(["0", "never"]);
+    });
+
+    it("updates to the branch chosen through the CLI", async () => {
+      await register("app");
+      const author = join(root, "app-author");
+      git(author, "switch", "-c", "develop");
+      const develop = await commit(author, "develop.ts");
+      git(author, "push", "origin", "develop");
+      const cli = join(import.meta.dir, "../../../src/cli/index.ts");
+      const run = (...args: string[]): number =>
+        Bun.spawnSync([process.execPath, cli, "auto-update-branch", ...args], {
+          cwd: root,
+          env: { ...process.env, DATA_PATH: dataPath },
+          timeout: 30_000,
+        }).exitCode;
+
+      expect(run("app", "a..b")).toBe(1);
+      expect(run("app", "develop")).toBe(0);
+      Bun.env[AUTO_UPDATE_INTERVAL_ENV] = "5";
+      await whileRunning(dependencies(), "SIGINT");
+      expect(output.join("\n")).toContain("1 updated");
+      expect(await indexedCommit("app")).toBe(develop);
+
+      expect(run("app", "--clear")).toBe(0);
+      expect((await store.getRepository("app"))?.autoUpdateBranch).toBeUndefined();
     });
 
     it("sends the configured token to the remote", async () => {

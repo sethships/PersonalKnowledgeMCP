@@ -71,13 +71,13 @@ export async function autoUpdateCommand(initialize: () => Promise<CliDependencie
     for (const signal of STOP_SIGNALS) process.once(signal, stop);
     const service = new AutoUpdateService({
       repositoryService: deps.repositoryService,
-      update: async (name) => {
+      update: async (name, branch) => {
         // A deletion-only update against an unreachable store would set the
         // repository to "error" and exclude it from every later check.
         if (!(await deps.chromaClient.healthCheck())) {
           throw new Error("ChromaDB is not reachable; the update is retried at the next check");
         }
-        return deps.updateCoordinator.updateRepository(name);
+        return deps.updateCoordinator.updateRepository(name, { branch });
       },
       dataPath: deps.dataPath,
       intervalMinutes,

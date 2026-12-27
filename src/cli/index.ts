@@ -10,6 +10,7 @@
  * - update: Update a repository with latest changes
  * - update-all: Update all repositories
  * - auto-update: Check for new commits on a period and update
+ * - auto-update-branch: Choose the branch automatic updates follow
  * - reset-update: Reset stuck update state
  * - migrate-extensions: Backfill empty includeExtensions metadata
  * - health: Health check
@@ -34,6 +35,7 @@ import { healthCommand } from "./commands/health-command.js";
 import { updateRepositoryCommand } from "./commands/update-repository-command.js";
 import { updateAllCommand } from "./commands/update-all-command.js";
 import { autoUpdateCommand } from "./commands/auto-update-command.js";
+import { autoUpdateBranchCommand } from "./commands/auto-update-branch-command.js";
 import { historyCommand } from "./commands/history-command.js";
 import { resetUpdateCommand } from "./commands/reset-update-command.js";
 import {
@@ -269,6 +271,21 @@ program
       await autoUpdateCommand(() =>
         initializeDependencies({ exitOnSignal: false, requireGraph: true })
       );
+    } catch (error) {
+      handleCommandError(error);
+    }
+  });
+
+// Auto-update-branch command
+program
+  .command("auto-update-branch")
+  .description("Choose the branch that automatic updates of a repository follow")
+  .argument("<repository>", "Repository name")
+  .argument("[branch]", "Branch to follow")
+  .option("--clear", "Follow the default branch again")
+  .action(async (repository: string, branch: string | undefined, options: { clear?: boolean }) => {
+    try {
+      await autoUpdateBranchCommand(repository, branch, options);
     } catch (error) {
       handleCommandError(error);
     }

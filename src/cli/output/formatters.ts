@@ -377,8 +377,6 @@ export function createRepositoryTable(
 /**
  * Format the state of automatic updates
  *
- * Lists only repositories with something to report; the others are up to date.
- *
  * @param status - Status record written by `pk-mcp auto-update`
  * @param now - Current time in epoch milliseconds (injectable for tests)
  * @returns Formatted text ready to print
@@ -392,10 +390,10 @@ export function formatAutoUpdateStatus(status: AutoUpdateStatus, now: number = D
   if (now - new Date(status.lastCheckAt).getTime() > 2 * status.intervalMinutes * 60_000) {
     lines.push(chalk.yellow("  Overdue: check that 'pk-mcp auto-update' is running"));
   }
-  for (const [name, { outcome, detail }] of Object.entries(status.repositories)) {
-    if (outcome === "current" && !detail) continue;
+  for (const [name, { outcome, detail, branch }] of Object.entries(status.repositories)) {
     const color = outcome === "failed" ? chalk.red : chalk.gray;
-    lines.push(`  ${name}: ${color(outcome)}${detail ? ` - ${detail}` : ""}`);
+    const follows = branch ? ` (follows '${branch}')` : "";
+    lines.push(`  ${name}: ${color(outcome)}${follows}${detail ? ` - ${detail}` : ""}`);
   }
   if (status.lastError) {
     const { at, repository, message } = status.lastError;

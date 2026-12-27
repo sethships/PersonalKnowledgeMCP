@@ -221,6 +221,8 @@ export class IncrementalUpdateCoordinator {
    * 9. Updates metadata with new commit SHA
    *
    * @param repositoryName - Name of repository to update (metadata key)
+   * @param options - `branch`: branch of the remote to update to instead of the one the
+   *   repository was registered with. Has no effect on a checkout the user owns.
    * @returns Result with status, statistics, and any errors
    *
    * @throws {RepositoryNotFoundError} If repository not in metadata store
@@ -239,7 +241,10 @@ export class IncrementalUpdateCoordinator {
    * console.log(`Files modified: ${result.stats.filesModified}`);
    * ```
    */
-  async updateRepository(repositoryName: string): Promise<CoordinatorResult> {
+  async updateRepository(
+    repositoryName: string,
+    options: { branch?: string } = {}
+  ): Promise<CoordinatorResult> {
     const startTime = Date.now();
 
     // Generate correlation ID for tracing this update operation
@@ -330,7 +335,15 @@ export class IncrementalUpdateCoordinator {
       let comparison: CommitComparison;
       let clonePulled = false;
 
-      if (isGitHub && parsedUrl) {
+      // A pull would merge the other branch into the one the clone is on, and the
+      // GitHub comparison only lists changes since the two branches split. So on a
+      // change of branch, compare the commits in the clone and then switch it.
+      const branch = options.branch ?? repo.branch;
+      const switchBranch =
+        !isLocalPath(repo.url!) &&
+        (branch !== repo.branch || (await this.isOnOtherBranch(repo.localPath, branch)));
+
+      if (isGitHub && parsedUrl && !switchBranch) {
         const { owner, repo: repoName } = parsedUrl;
 
         logger.debug(
@@ -451,10 +464,11 @@ export class IncrementalUpdateCoordinator {
         // Non-GitHub host or local path — use local git operations for change detection
         const localResult = await this.buildLocalGitComparison(
           repo.localPath,
-          repo.branch,
+          branch,
           repo.lastIndexedCommitSha,
           repo.url!,
-          logger
+          logger,
+          switchBranch
         );
 
         if (!localResult) {
@@ -532,6 +546,9 @@ export class IncrementalUpdateCoordinator {
       // and when a truncated API comparison already required the pull.
       if (clonePulled) {
         logger.debug({ repository: repositoryName }, "Local clone already updated");
+      } else if (switchBranch) {
+        await this.switchLocalClone(repo.localPath, branch, headCommit.sha);
+        logger.info({ repository: repositoryName, branch }, "Switched local clone to branch");
       } else if (!isLocalPath(repo.url!)) {
         await this.updateLocalClone(repo.localPath, repo.branch, repo.url!);
         logger.info(
@@ -768,7 +785,11 @@ export class IncrementalUpdateCoordinator {
             : "Repository was removed during its update; not registering it again"
         );
       } else {
-        await this.repositoryService.updateRepository(updatedMetadata);
+        await this.repositoryService.updateRepository({
+          ...updatedMetadata,
+          // The user can change this one while an update runs
+          autoUpdateBranch: lockHolder?.autoUpdateBranch,
+        });
         inProgressFlagSet = false; // Flag cleared in metadata
 
         logger.info(
@@ -943,7 +964,8 @@ export class IncrementalUpdateCoordinator {
     branch: string,
     lastIndexedCommitSha: string,
     repoUrl: string,
-    logger: Logger
+    logger: Logger,
+    switchBranch: boolean
   ): Promise<{
     headCommit: CommitInfo;
     comparison: CommitComparison;
@@ -957,7 +979,10 @@ export class IncrementalUpdateCoordinator {
         // Fetch with depth 100: covers most incremental update windows.
         // When the base commit falls outside this depth (e.g., very infrequent updates),
         // the diff may fail, and the update is then refused.
-        await git.fetch(["origin", branch, "--depth", "100"]);
+        // A shallow clone only maps the branch it was created with, so any other
+        // branch needs its origin/<branch> named here.
+        const ref = switchBranch ? `+refs/heads/${branch}:refs/remotes/origin/${branch}` : branch;
+        await git.fetch(["origin", ref, "--depth", "100"]);
         logger.debug({ localPath, branch }, "Fetched latest from remote for change detection");
       } catch (err) {
         logger.warn(
@@ -1079,6 +1104,34 @@ export class IncrementalUpdateCoordinator {
       }
     }
     return files;
+  }
+
+  /**
+   * Whether a clone was left on another branch by an update with a `branch` option.
+   *
+   * An unreadable clone counts as no, so that the update itself reports the problem.
+   */
+  private async isOnOtherBranch(localPath: string, branch: string): Promise<boolean> {
+    try {
+      const head = await this.createGit(localPath).raw(["symbolic-ref", "--quiet", "HEAD"]);
+      const current = head.trim();
+      return current.startsWith("refs/heads/") && current !== `refs/heads/${branch}`;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Put a clone owned by this tool on `branch` at `sha`, whatever it was on before.
+   *
+   * @throws {GitPullError} If git cannot check out the commit
+   */
+  private async switchLocalClone(localPath: string, branch: string, sha: string): Promise<void> {
+    try {
+      await this.createGit(localPath).raw(["checkout", "--force", "-B", branch, sha]);
+    } catch (error) {
+      throw new GitPullError(localPath, error instanceof Error ? error.message : String(error));
+    }
   }
 
   /**

@@ -651,7 +651,13 @@ export class IngestionService {
           effectiveSource === "local-folder" ? (options.followSymlinks ?? false) : undefined,
       });
 
-      await this.repositoryService.updateRepository(metadata);
+      // A re-index replaces the whole entry, but the branch chosen for automatic
+      // updates is a decision of the user and not a result of indexing
+      const replaced = await this.repositoryService.getRepository(repositoryName);
+      await this.repositoryService.updateRepository({
+        ...metadata,
+        ...(replaced?.autoUpdateBranch && { autoUpdateBranch: replaced.autoUpdateBranch }),
+      });
 
       this.logger.info("Repository metadata updated", {
         repository: repositoryName,
