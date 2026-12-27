@@ -53,6 +53,8 @@ export interface AutoUpdateRepositoryStatus {
   checkedAt: string;
   /** Reason or extra information, credentials removed. */
   detail?: string;
+  /** Branch the automatic updates of this repository follow, if known. */
+  branch?: string;
 }
 
 /** Status record written to the data directory after every check. */

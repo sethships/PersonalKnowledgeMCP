@@ -488,6 +488,7 @@ describe("IngestionService", () => {
         fileCount: 10,
         chunkCount: 50,
         errorMessage: undefined,
+        autoUpdateBranch: "develop",
       } as RepositoryInfo);
 
       const mockFiles = [createMockFile("src/new-file.ts")];
@@ -505,6 +506,8 @@ describe("IngestionService", () => {
 
       expect(result.status).toBe("success");
       expect(result.stats.filesScanned).toBe(1);
+      // A choice of the user, not a result of indexing (#607)
+      expect((await mockRepoService.getRepository(testRepoName))?.autoUpdateBranch).toBe("develop");
     });
 
     it("should prevent concurrent indexing", async () => {

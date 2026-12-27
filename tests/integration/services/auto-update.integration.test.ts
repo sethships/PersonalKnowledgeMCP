@@ -28,6 +28,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { stripVTControlCharacters } from "node:util";
+import { autoUpdateBranchCommand } from "../../../src/cli/commands/auto-update-branch-command.js";
 import { autoUpdateCommand } from "../../../src/cli/commands/auto-update-command.js";
 import { statusCommand } from "../../../src/cli/commands/status-command.js";
 import { formatAutoUpdateStatus } from "../../../src/cli/output/formatters.js";
@@ -751,14 +752,216 @@ describe("automatic index updates", () => {
       expect(processChanges).not.toHaveBeenCalled();
     });
 
-    it("follows the checkout to another branch", async () => {
+    it("skips other branches and a detached HEAD, then updates on the default branch", async () => {
       const repo = await register("app", "local-git");
       git(repo.localPath, "switch", "-c", "feature");
-      const head = await commit(repo.localPath, "feature.ts");
+      await commit(repo.localPath, "feature.ts");
       const before = checkoutState(repo.localPath);
-      await service().checkAll();
-      expect(await indexedCommit("app")).toBe(head);
+
+      let status = await service().checkAll();
+      expect(status.repositories["app"]).toMatchObject({
+        outcome: "skipped",
+        detail: "The checkout is on 'feature'. Automatic updates follow 'main'",
+        branch: "main",
+      });
+      expect(status.lastError).toBeUndefined();
       expect(checkoutState(repo.localPath)).toBe(before);
+
+      git(repo.localPath, "switch", "--detach");
+      status = await service().checkAll();
+      expect(status.repositories["app"]).toMatchObject({
+        outcome: "skipped",
+        detail: "The checkout is on a detached HEAD. Automatic updates follow 'main'",
+      });
+      expect(status.lastError).toBeUndefined();
+      expect(await indexedCommit("app")).toBe(repo.lastIndexedCommitSha);
+      expect(processChanges).not.toHaveBeenCalled();
+
+      git(repo.localPath, "switch", "main");
+      const head = await commit(repo.localPath, "main.ts");
+      status = await service().checkAll();
+      expect(status.repositories["app"]).toMatchObject({ outcome: "updated", branch: "main" });
+      expect(await indexedCommit("app")).toBe(head);
+    });
+
+    it("follows main or master when origin/HEAD is not set", async () => {
+      const repo = await register("app", "local-git");
+      git(repo.localPath, "remote", "set-head", "origin", "--delete");
+      git(repo.localPath, "switch", "-c", "feature");
+      await commit(repo.localPath, "feature.ts");
+      expect((await service().checkAll()).repositories["app"]).toMatchObject({
+        outcome: "skipped",
+        detail: "The checkout is on 'feature'. Automatic updates follow 'main' or 'master'",
+      });
+
+      git(repo.localPath, "switch", "main");
+      git(repo.localPath, "branch", "-m", "master");
+      const head = await commit(repo.localPath, "master.ts");
+      expect((await service().checkAll()).repositories["app"]).toMatchObject({
+        outcome: "updated",
+        branch: "master",
+      });
+      expect(await indexedCommit("app")).toBe(head);
+    });
+
+    it("follows the branch origin/HEAD points at", async () => {
+      const repo = await register("app", "local-git");
+      git(
+        repo.localPath,
+        "symbolic-ref",
+        "refs/remotes/origin/HEAD",
+        "refs/remotes/origin/trunk/v2"
+      );
+      await commit(repo.localPath, "main.ts");
+      expect((await service().checkAll()).repositories["app"]).toMatchObject({
+        outcome: "skipped",
+        detail: "The checkout is on 'main'. Automatic updates follow 'trunk/v2'",
+      });
+
+      git(repo.localPath, "switch", "-c", "trunk/v2");
+      const head = await commit(repo.localPath, "trunk.ts");
+      expect((await service().checkAll()).repositories["app"]?.outcome).toBe("updated");
+      expect(await indexedCommit("app")).toBe(head);
+    });
+  });
+
+  describe("chosen branch", () => {
+    let log: Mock<typeof console.log>;
+    beforeEach(() => {
+      log = spyOn(console, "log").mockImplementation(() => {});
+    });
+    afterEach(() => log.mockRestore());
+
+    const choose = (branch: string): Promise<void> =>
+      autoUpdateBranchCommand("app", branch, {}, store);
+    const clear = (): Promise<void> =>
+      autoUpdateBranchCommand("app", undefined, { clear: true }, store);
+
+    /** Commit in the author's work tree on another branch and push it. */
+    async function pushBranch(branch: string, file: string): Promise<string> {
+      const author = join(root, "app-author");
+      const exists = git(author, "branch", "--list", branch) !== "";
+      git(author, "switch", ...(exists ? [] : ["-c"]), branch);
+      const sha = await commit(author, file);
+      git(author, "push", "origin", branch);
+      git(author, "switch", "main");
+      return sha;
+    }
+
+    it("applies to a local checkout until it is cleared, also after a restart", async () => {
+      const repo = await register("app", "local-git");
+      await choose("develop");
+      RepositoryMetadataStoreImpl.resetInstance();
+      store = RepositoryMetadataStoreImpl.getInstance(dataPath);
+      coordinator = createCoordinator();
+
+      await commit(repo.localPath, "main.ts");
+      expect((await service().checkAll()).repositories["app"]).toMatchObject({
+        outcome: "skipped",
+        detail: "The checkout is on 'main'. Automatic updates follow 'develop'",
+      });
+      git(repo.localPath, "switch", "-c", "develop");
+      const develop = await commit(repo.localPath, "develop.ts");
+      expect((await service().checkAll()).repositories["app"]).toMatchObject({
+        outcome: "updated",
+        branch: "develop",
+      });
+      expect(await indexedCommit("app")).toBe(develop);
+
+      await clear();
+      expect((await store.getRepository("app"))?.autoUpdateBranch).toBeUndefined();
+      expect((await service().checkAll()).repositories["app"]?.detail).toContain("follow 'main'");
+      git(repo.localPath, "switch", "main");
+      expect((await service().checkAll()).repositories["app"]?.outcome).toBe("updated");
+      expect(await indexedCommit("app")).toBe(git(repo.localPath, "rev-parse", "main"));
+    });
+
+    it.each(["any git host", "github.com"])("applies to a remote on %s", async (host) => {
+      const repo = await register("app");
+      if (host === "github.com") {
+        // Git reads the local remote instead. A GitHub API call would throw, because
+        // the test client has no methods.
+        const url = "https://github.com/o/r.git";
+        git(root, "config", "--global", `url.${repo.url}.insteadOf`, url);
+        await store.updateRepository({ ...repo, url });
+      }
+      const first = await pushBranch("develop", "develop.ts");
+      const main = await pushCommit("app", "main.ts");
+      await choose("develop");
+
+      let status = await service().checkAll();
+      expect(status.repositories["app"]).toMatchObject({ outcome: "updated", branch: "develop" });
+      expect(await indexedCommit("app")).toBe(first);
+      expect(git(repo.localPath, "ls-files").split("\n")).toEqual(["develop.ts", "first.ts"]);
+      expect((await service().checkAll()).repositories["app"]?.outcome).toBe("current");
+
+      const second = await pushBranch("develop", "second.ts");
+      status = await service().checkAll();
+      expect(status.repositories["app"]?.outcome).toBe("updated");
+      expect(await indexedCommit("app")).toBe(second);
+
+      // A manual update still uses the branch the repository was registered with
+      processChanges.mockClear();
+      expect((await coordinator.updateRepository("app")).status).toBe("updated");
+      expect(await indexedCommit("app")).toBe(main);
+      expect(git(repo.localPath, "rev-parse", "HEAD")).toBe(main);
+      expect(processChanges.mock.calls[0]?.[0]).toEqual([
+        { path: "develop.ts", status: "deleted" },
+        { path: "main.ts", status: "added" },
+        { path: "second.ts", status: "deleted" },
+      ]);
+    });
+
+    it("reports a chosen branch the remote does not have", async () => {
+      await register("app");
+      await choose("gone");
+      const status = await service().checkAll();
+      expect(status.repositories["app"]).toMatchObject({ outcome: "failed", branch: "gone" });
+      expect(status.lastError?.message).toBe("Branch 'gone' was not found on the remote");
+    });
+
+    it("keeps a choice made while an update runs", async () => {
+      await register("app");
+      const pushed = await pushCommit("app", "second.ts");
+      const working = embed;
+      embed = async (texts) => {
+        await choose("develop");
+        return working(texts);
+      };
+      await service().checkAll();
+      expect(await store.getRepository("app")).toMatchObject({
+        autoUpdateBranch: "develop",
+        lastIndexedCommitSha: pushed,
+      });
+    });
+
+    it.each([
+      "",
+      " ",
+      "a b",
+      "a..b",
+      "-x",
+      "--upload-pack=x",
+      "@{-1}",
+      "HEAD",
+      "a.lock",
+      "a~1",
+      "/a",
+    ])("rejects the name '%s'", async (name) => {
+      const repo = await register("app");
+      await expect(choose(name)).rejects.toThrow("not a valid branch name");
+      expect(await store.getRepository("app")).toEqual(repo);
+    });
+
+    it("rejects unknown repositories, folders, and unclear requests", async () => {
+      const repo = await register("app");
+      await expect(autoUpdateBranchCommand("other", "main", {}, store)).rejects.toThrow("other");
+      await expect(autoUpdateBranchCommand("app", undefined, {}, store)).rejects.toThrow("--clear");
+      await expect(autoUpdateBranchCommand("app", "main", { clear: true }, store)).rejects.toThrow(
+        "--clear"
+      );
+      await store.updateRepository({ ...repo, name: "docs", source: "local-folder", url: null });
+      await expect(autoUpdateBranchCommand("docs", "main", {}, store)).rejects.toThrow("folder");
     });
   });
 
@@ -1038,7 +1241,7 @@ describe("automatic index updates", () => {
             intervalMinutes: 5,
             lastCheckAt: at,
             repositories: {
-              good: { outcome: "current", checkedAt: at },
+              good: { outcome: "current", checkedAt: at, branch: "develop" },
               bad: { outcome: "failed", checkedAt: at, detail: "no route" },
             },
             lastError: { at, repository: "bad", message: "no route" },
@@ -1049,7 +1252,7 @@ describe("automatic index updates", () => {
       expect(text).toContain("Overdue");
       expect(text).toContain("bad: failed - no route");
       expect(text).toContain("Last error: 2026-01-01 00:00:00 UTC bad: no route");
-      expect(text).not.toContain("good");
+      expect(text).toContain("good: current (follows 'develop')");
       expect(
         formatAutoUpdateStatus(
           {
