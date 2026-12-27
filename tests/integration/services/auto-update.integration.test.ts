@@ -47,7 +47,10 @@ import {
   type AutoUpdateServiceOptions,
 } from "../../../src/services/auto-update-service.js";
 import type { GitHubClient } from "../../../src/services/github-client-types.js";
-import type { CoordinatorResult } from "../../../src/services/incremental-update-coordinator-types.js";
+import type {
+  CoordinatorConfig,
+  CoordinatorResult,
+} from "../../../src/services/incremental-update-coordinator-types.js";
 import { ConcurrentUpdateError } from "../../../src/services/incremental-update-coordinator-errors.js";
 import { IncrementalUpdateCoordinator } from "../../../src/services/incremental-update-coordinator.js";
 import { IncrementalUpdatePipeline } from "../../../src/services/incremental-update-pipeline.js";
@@ -66,11 +69,7 @@ describe("automatic index updates", () => {
   /** Chunks the vector store reports as deleted per file. */
   let deletedChunks: number;
 
-  type CoordinatorOptions = ConstructorParameters<typeof IncrementalUpdateCoordinator>[3] & {
-    gitBlockTimeoutMs?: number;
-  };
-
-  function createCoordinator(options: CoordinatorOptions = {}): IncrementalUpdateCoordinator {
+  function createCoordinator(options: CoordinatorConfig = {}): IncrementalUpdateCoordinator {
     const embeddings = {
       providerId: "fake",
       modelId: "fake",

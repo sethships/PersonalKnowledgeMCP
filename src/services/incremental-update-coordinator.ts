@@ -45,6 +45,9 @@ import {
   ConcurrentUpdateError,
 } from "./incremental-update-coordinator-errors.js";
 
+/** Default for {@link CoordinatorConfig.gitBlockTimeoutMs}. */
+const GIT_BLOCK_TIMEOUT_MS = 10 * 60_000;
+
 /**
  * Service for orchestrating incremental repository updates.
  *
@@ -134,6 +137,11 @@ export class IncrementalUpdateCoordinator {
   private readonly gitPat?: string;
 
   /**
+   * Milliseconds without output after which a git process is killed.
+   */
+  private readonly gitBlockTimeoutMs: number;
+
+  /**
    * Create an incremental update coordinator.
    *
    * @param githubClient - GitHub API client for commit detection
@@ -158,6 +166,7 @@ export class IncrementalUpdateCoordinator {
     this.simpleGitFactory = config.simpleGitFactory;
     this.githubPat = config.githubPat;
     this.gitPat = config.gitPat;
+    this.gitBlockTimeoutMs = config.gitBlockTimeoutMs ?? GIT_BLOCK_TIMEOUT_MS;
   }
 
   /**
@@ -165,7 +174,9 @@ export class IncrementalUpdateCoordinator {
    * Uses injected factory if provided (for testing), otherwise uses simpleGit directly.
    */
   private createGit(path: string): SimpleGit {
-    return this.simpleGitFactory ? this.simpleGitFactory(path) : simpleGit(path);
+    return this.simpleGitFactory
+      ? this.simpleGitFactory(path)
+      : simpleGit(path, { timeout: { block: this.gitBlockTimeoutMs } });
   }
 
   /**
@@ -679,9 +690,15 @@ export class IncrementalUpdateCoordinator {
         }),
       };
 
-      // Add to history with rotation
+      // Add to history with rotation. A retry of the same held-back commit replaces the
+      // entry of the previous attempt (newest first), so that repeated retries do not
+      // push real updates out of the history.
+      const previousEntry = repo.updateHistory?.[0];
+      const isRepeatedRetry =
+        previousEntry?.status === "incomplete" &&
+        previousEntry.previousCommit === repo.lastIndexedCommitSha;
       const updatedHistory = addHistoryEntry(
-        repo.updateHistory,
+        blockShaAdvancement && isRepeatedRetry ? repo.updateHistory?.slice(1) : repo.updateHistory,
         historyEntry,
         this.updateHistoryLimit
       );
@@ -701,13 +718,18 @@ export class IncrementalUpdateCoordinator {
         incrementalUpdateCount: (repo.incrementalUpdateCount || 0) + 1,
         // Update file and chunk counts based on pipeline results. With the SHA held
         // back the next run repeats the whole diff, so its files are counted then.
+        // Never below zero: the store rejects negative counts, and the update could
+        // then not be completed on any later run either.
         fileCount: blockShaAdvancement
           ? repo.fileCount
-          : repo.fileCount + pipelineResult.stats.filesAdded - pipelineResult.stats.filesDeleted,
-        chunkCount:
-          repo.chunkCount +
-          pipelineResult.stats.chunksUpserted -
-          pipelineResult.stats.chunksDeleted,
+          : Math.max(
+              0,
+              repo.fileCount + pipelineResult.stats.filesAdded - pipelineResult.stats.filesDeleted
+            ),
+        chunkCount: Math.max(
+          0,
+          repo.chunkCount + pipelineResult.stats.chunksUpserted - pipelineResult.stats.chunksDeleted
+        ),
         // Only set "error" when ALL files failed (historyStatus === "failed")
         // Partial success is still usable for search
         status: historyStatus === "failed" ? "error" : "ready",
@@ -726,21 +748,24 @@ export class IncrementalUpdateCoordinator {
         updateStartedAt: undefined,
       };
 
-      // Another run may have reclaimed the lease while we were working. Our
-      // `updatedMetadata` is spread from a snapshot taken at OUR start time, so
-      // committing it would overwrite everything the current owner has written.
+      // Another run may have reclaimed the lease while we were working, or the
+      // repository may have been removed. Our `updatedMetadata` is spread from a
+      // snapshot taken at OUR start time, so committing it would overwrite everything
+      // the current owner has written, or register the removed repository again.
       const lockHolder = await this.repositoryService.getRepository(repositoryName);
-      if (lockHolder && lockHolder.updateStartedAt !== ownedLockToken) {
+      if (lockHolder?.updateStartedAt !== ownedLockToken) {
         inProgressFlagSet = false; // Not ours to clear.
         logger.error(
           {
             repository: repositoryName,
             ownedLockToken,
-            currentLock: lockHolder.updateStartedAt,
+            currentLock: lockHolder?.updateStartedAt,
           },
-          "Update lease was reclaimed by a concurrent run; abandoning metadata write to avoid " +
-            "overwriting the current owner. The index changes made by this run remain in place " +
-            "and the next update will reconcile them."
+          lockHolder
+            ? "Update lease was reclaimed by a concurrent run; abandoning metadata write to avoid " +
+                "overwriting the current owner. The index changes made by this run remain in place " +
+                "and the next update will reconcile them."
+            : "Repository was removed during its update; not registering it again"
         );
       } else {
         await this.repositoryService.updateRepository(updatedMetadata);
@@ -928,6 +953,7 @@ export class IncrementalUpdateCoordinator {
     // For remote (non-local-path) repos, fetch to get latest remote state
     if (!isLocalPath(repoUrl)) {
       try {
+        await this.refreshOriginUrl(git, repoUrl);
         // Fetch with depth 100: covers most incremental update windows.
         // When the base commit falls outside this depth (e.g., very infrequent updates),
         // the diff may fail, and the update is then refused.
@@ -960,7 +986,12 @@ export class IncrementalUpdateCoordinator {
     };
 
     // Get changed files between last indexed commit and new HEAD
-    const files = await this.listChangedFilesFromClone(localPath, lastIndexedCommitSha, headSha);
+    const files = await this.listChangedFilesFromClone(
+      localPath,
+      lastIndexedCommitSha,
+      headSha,
+      !isLocalPath(repoUrl)
+    );
 
     // Count commits between base and head (best-effort)
     let totalCommits = 1;
@@ -987,12 +1018,16 @@ export class IncrementalUpdateCoordinator {
    * There is no fallback: an incomplete list would advance the indexed commit
    * past changes that were never processed, so any failure refuses the update.
    *
+   * @param detectRenames - False for a checkout the user owns: rename detection reads
+   *   file contents, which git downloads into a partial clone when they are missing.
+   *   A rename is then listed as a deletion plus an addition.
    * @throws {GitPullError} If the clone cannot produce the diff
    */
   private async listChangedFilesFromClone(
     localPath: string,
     baseSha: string,
-    headSha: string
+    headSha: string,
+    detectRenames = true
   ): Promise<FileChange[]> {
     try {
       // quotePath=false keeps non-ASCII paths readable instead of quoted and escaped
@@ -1001,7 +1036,7 @@ export class IncrementalUpdateCoordinator {
         "core.quotePath=false",
         "diff",
         "--name-status",
-        "--find-renames",
+        detectRenames ? "--find-renames" : "--no-renames",
         baseSha,
         headSha,
       ]);
@@ -1047,6 +1082,25 @@ export class IncrementalUpdateCoordinator {
   }
 
   /**
+   * Point `origin` of a clone at the current token.
+   *
+   * Must run before every fetch or pull: the clone stores the token it was created
+   * with, which may have expired. The remote is only rewritten when a credential
+   * applies, so public and SSH repositories keep their URL.
+   *
+   * @returns False when no credential applies to the URL
+   */
+  private async refreshOriginUrl(git: SimpleGit, url: string): Promise<boolean> {
+    const authenticatedUrl = buildAuthenticatedGitUrl(url, {
+      githubPat: this.githubPat,
+      gitPat: this.gitPat,
+    });
+    if (authenticatedUrl === url) return false;
+    await git.remote(["set-url", "origin", authenticatedUrl]);
+    return true;
+  }
+
+  /**
    * Update local repository clone via git pull.
    *
    * Performs `git pull origin <branch>` on the local clone to sync with
@@ -1080,16 +1134,7 @@ export class IncrementalUpdateCoordinator {
       // Otherwise use simple-git
       const git = this.createGit(localPath);
 
-      // Refresh the authenticated origin URL so the pull uses the freshly
-      // resolved PAT rather than any (possibly expired) token embedded in the
-      // clone's stored origin URL. Only update when a credential is actually
-      // injected to avoid rewriting the remote for public/SSH repos.
-      const authenticatedUrl = buildAuthenticatedGitUrl(url, {
-        githubPat: this.githubPat,
-        gitPat: this.gitPat,
-      });
-      if (authenticatedUrl !== url) {
-        await git.remote(["set-url", "origin", authenticatedUrl]);
+      if (await this.refreshOriginUrl(git, url)) {
         this.logger.debug({ localPath, branch }, "Refreshed authenticated origin URL");
       } else if (this.githubPat || this.gitPat) {
         // A token is configured but no credential was injected — the URL is an
